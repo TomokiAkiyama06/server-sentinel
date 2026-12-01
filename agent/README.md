@@ -115,6 +115,28 @@ instead would let `capture_admin` approve a camera the service cannot open.
 Before rolling back to a release without Issue #14 capture support, remove the
 `capture` section, which that release refuses as an unknown key.
 
+The unit's additional sandboxing (Owner approval 2026-12-01) also changes the
+generated unit, so a host installed before it is moved to it by the same
+re-install procedure (on the production capture host only with Owner
+confirmation); until then `update` refuses the differing unit. Added:
+`SystemCallArchitectures=native`; `SystemCallFilter=@system-service` plus
+`landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self`
+(systemd puts them in `@sandbox`, not `@system-service`, and `uvc_sandbox`
+needs them), then `SystemCallFilter=~@privileged`, with
+`SystemCallErrorNumber=EPERM`; `RestrictNamespaces=`, `RestrictRealtime=`,
+`ProtectKernelLogs=`, `ProtectClock=` (systemd then also allows reading the RTC
+devices in the device ACL; their files remain root-only), `ProtectHostname=`,
+`ProtectProc=invisible` and `ProcSubset=pid` (the Agent reads only
+`/proc/self/...` and `/proc/<pid>/stat` of its own children), `PrivateIPC=` and
+`RemoveIPC=`. Not set: `MemoryDenyWriteExecute=` (the encoder child's
+`videoconvert` uses ORC, which generates code at run time), `IPAddressAllow=` /
+`IPAddressDeny=` (the ingest host may be a DNS name and may change in the
+configuration without a re-install), `SystemCallFilter=~@resources` (it is not
+verified that the GStreamer/OpenH264 children make no scheduling or
+resource-limit call)
+and `PrivateUsers=` (it would show root-owned files as `nobody` to the
+ownership checks). Every directive exists in systemd 255 (Ubuntu 24.04).
+
 Issue #16: with a `ring` section the Owner chooses the ring's mode and value
 locally, the same way (service stopped, as the service account, a typed word on
 the controlling terminal):

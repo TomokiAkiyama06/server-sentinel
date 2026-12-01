@@ -81,6 +81,40 @@ def quote(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
 
 
+# Additional sandboxing of the service (Owner approval 2026-12-01); every
+# directive exists in systemd 255 (Ubuntu 24.04).
+# - `@system-service` does not contain the Landlock calls (they are in
+#   `@sandbox`, with `seccomp`, which is not needed), and `uvc_sandbox`
+#   confines the capture and encoder children with them, so exactly those three
+#   are allowed; `@privileged` (setuid, chown, capset, clock, ...) is removed.
+#   A call outside the list fails with EPERM instead of killing the process.
+# - `ProtectProc=invisible` hides only processes the service cannot ptrace;
+#   its own children (same account, no_new_privs; a child's Landlock domain
+#   does not restrict the Agent) stay visible, which the process-group scans of
+#   `uvc_pipeline` and `h264_encoder` rely on. `ProcSubset=pid` keeps
+#   `/proc/self/{mountinfo,fdinfo,fd}` (media-root checks, SQLite ledger) and
+#   `/proc/<pid>/stat`; nothing reads `/proc/sys`, `/proc/meminfo` and the like.
+# - `MemoryDenyWriteExecute=` is not set: the encoder child's `videoconvert`
+#   uses ORC, which generates executable code at run time.
+# - `IPAddressAllow=` is not set: the ingest host may be a DNS name (resolved
+#   at run time), and a change of `main_ingest` in the configuration
+#   without reinstalling would silently cut the Agent off.
+SYSCALL_HARDENING = """SystemCallArchitectures=native
+SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+RestrictNamespaces=true
+RestrictRealtime=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+PrivateIPC=true
+RemoveIPC=true
+"""
+
+
 def render_unit(executable, config, settings, account, group, devices=()):
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*[$]?", account):
         raise ValueError("invalid dedicated account")
@@ -135,7 +169,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-Environment=PYTHONDONTWRITEBYTECODE=1
+{SYSCALL_HARDENING}Environment=PYTHONDONTWRITEBYTECODE=1
 
 [Install]
 WantedBy=multi-user.target
