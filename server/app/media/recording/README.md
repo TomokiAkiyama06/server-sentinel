@@ -43,9 +43,10 @@ policy, audited codec validator/muxer and authorization prerequisites are wired.
   `fmp4_h264.py` (Issue #313, D13) provides the structural half for H.264
   fragmented MP4. `StructuralH264Fmp4` accepts exactly the layout of the
   project's own writer (`agent/media_capture_agent/fmp4.py`): one video
-  track, no audio or metadata, an empty sample table, samples that fill
-  `mdat`, an IDR first, an SPS within the profile allowlist and the size
-  bound that matches the track, and a duration within one frame of the
+  track with the writer's track ID, no audio or metadata, one empty
+  self-contained data reference, an empty sample table, samples that fill
+  `mdat`, an IDR first, an SPS within the profile allowlist whose displayed
+  and coded (macroblock-rounded) size are within the bound and match the track, and a duration within one frame of the
   segment's interval. Any deviation gets a fixed `RecordingError` code.
   `ValidatedH264Segments` adds the full-frame decoder (a confined
   `openh264dec` child; a follow-up). Until that decoder exists, Main keeps

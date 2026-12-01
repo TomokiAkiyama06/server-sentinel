@@ -51,10 +51,17 @@ class Bits:
         return bytes(int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8))
 
 
-def sps(width_mbs=80, height_mbs=45, profile=66):
+def sps(width_mbs=80, height_mbs=45, profile=66, crop=None):
+    """``crop`` is (left, right, top, bottom) in 4:2:0 crop units (2 pixels)."""
     bits = Bits().u(8, profile).u(8, 0xC0).u(8, 31).ue(0)
     bits.ue(0).ue(0).ue(2).ue(1).u(1, 0).ue(width_mbs - 1).ue(height_mbs - 1).u(1, 1).u(1, 1)
-    bits.u(1, 0).u(1, 0)
+    if crop:
+        bits.u(1, 1)
+        for value in crop:
+            bits.ue(value)
+    else:
+        bits.u(1, 0)
+    bits.u(1, 0)
     return bytes([0x67]) + bits.rbsp()
 
 
@@ -143,6 +150,66 @@ class StructureTests(unittest.TestCase):
             StructuralH264Fmp4(maximum_width=1920, maximum_height=1080,
                                profiles=frozenset({100})).validate(segment(segment_bytes()))
         self.assertEqual(str(caught.exception), "SEGMENT_PROFILE_UNSUPPORTED")
+
+    def test_the_coded_picture_is_bounded_not_only_the_cropped_one(self):
+        # 1920x1088 coded, cropped to 1080: the macroblock rounding is allowed.
+        hd = sps(120, 68, crop=(0, 0, 0, 4))
+        facts = check().inspect(segment(segment_bytes(parameter_set=hd)))
+        self.assertEqual((facts.width, facts.height), (1920, 1080))
+        # 4096x4096 coded, cropped to 1280x720: displays small, decodes large.
+        large = sps(256, 256, crop=(0, (4096 - 1280) // 2, 0, (4096 - 720) // 2))
+        info = parse_sps(large)
+        self.assertEqual((info.width, info.height, info.coded_width, info.coded_height),
+                         (1280, 720, 4096, 4096))
+        self.assertRefused(segment_bytes(parameter_set=large), "SEGMENT_DIMENSIONS_EXCEEDED")
+
+    def test_track_ids_must_be_the_writers_everywhere(self):
+        def track(offset):
+            def rewrite(payload):
+                body = bytearray(payload)
+                struct.pack_into(">I", body, offset, 2)
+                return bytes(body)
+            return rewrite
+
+        for kind, offset in ((b"tkhd", 4 + 8), (b"trex", 4), (b"tfhd", 4)):
+            with self.subTest(kind=kind):
+                self.assertRefused(replace_box(segment_bytes(), kind, track(offset)),
+                                   "SEGMENT_CONTAINER_INVALID")
+
+    def test_only_the_self_contained_data_reference_is_accepted(self):
+        count = b"\x00\x00\x00\x00" + struct.pack(">I", 1)
+
+        def entry(kind, version_flags, body=b""):
+            return struct.pack(">I", 12 + len(body)) + kind + struct.pack(">I", version_flags) + body
+
+        cases = {
+            "unknown entry": (count + entry(b"udta", 1), "SEGMENT_CONTAINER_UNEXPECTED_BOX"),
+            "external url": (count + entry(b"url ", 0, b"http://x/\x00"),
+                             "SEGMENT_CONTAINER_UNEXPECTED_BOX"),
+            "missing entry": (count, "SEGMENT_CONTAINER_UNEXPECTED_BOX"),
+            "url with a location": (count + entry(b"url ", 1, b"x\x00"),
+                                    "SEGMENT_CONTAINER_INVALID"),
+            "two entries": (b"\x00" * 4 + struct.pack(">I", 2) + entry(b"url ", 1) * 2,
+                            "SEGMENT_CONTAINER_INVALID"),
+        }
+        for name, (payload, code) in cases.items():
+            with self.subTest(name):
+                self.assertRefused(replace_box(segment_bytes(), b"dref", lambda _p: payload), code)
+
+    def test_a_truncated_avcc_is_refused_with_the_fixed_error(self):
+        def cut_avcc(cut):
+            def rewrite(stsd):
+                # stsd: version/flags, entry count, avc1(78-byte entry, avcC).
+                avc1 = stsd[8 + 8:]
+                avcc = avc1[78 + 8:][:cut]
+                avc1 = avc1[:78] + struct.pack(">I", len(avcc) + 8) + b"avcC" + avcc
+                return stsd[:8] + struct.pack(">I", len(avc1) + 8) + b"avc1" + avc1
+            return rewrite
+
+        for cut in (6, 7, 8, 9):
+            with self.subTest(cut=cut):
+                data = replace_box(segment_bytes(), b"stsd", cut_avcc(cut))
+                self.assertRefused(data, "SEGMENT_PARAMETER_SET_INVALID")
 
     def test_an_extra_box_or_second_track_is_refused(self):
         data = segment_bytes()

@@ -11,15 +11,16 @@ This module is the structural half, standard library only. Following D13's
 project's writer (``agent/media_capture_agent/fmp4.py``; Issue #16):
 
     ftyp | moov(mvhd, trak(tkhd, mdia(mdhd, hdlr 'vide',
-           minf(vmhd, dinf(dref(url)), stbl(stsd(avc1(avcC)), empty stts, stsc,
+           minf(vmhd, dinf(dref(url, self-contained)), stbl(stsd(avc1(avcC)), empty stts, stsc,
            stsz, stco)))), mvex(trex)) | moof(mfhd, traf(tfhd, tfdt, trun)) | mdat
 
 and refuses anything else with one fixed ``RecordingError`` code: a second
-track or any audio, metadata or unknown box; a sample table that is not
-empty; sample data outside ``mdat`` or not covering it exactly; a first sample
+track or any audio, metadata or unknown box; a track ID other than the
+writer's in ``tkhd``, ``trex`` or ``tfhd``; a data reference other than one
+empty self-contained ``url `` entry; a sample table that is not empty; sample data outside ``mdat`` or not covering it exactly; a first sample
 that is not an IDR picture; NAL units of other types than slices, IDR slices
-and SEI; an SPS outside the profile allowlist or above the configured picture
-size, or one that disagrees with the track's declared size; and a duration
+and SEI; an SPS outside the profile allowlist, or whose displayed or coded
+(uncropped, macroblock-rounded) picture is above the configured size, or one that disagrees with the track's declared size; and a duration
 that does not match the segment's ``start_ms``..``end_ms`` within one frame.
 
 Passing this check is not decodability: ``ValidatedH264Segments`` also runs
@@ -45,6 +46,7 @@ _SYNC_FLAGS = 0x02000000
 _NON_SYNC_FLAGS = 0x01010000
 _MAX_BOXES = 64
 _MAX_EXP_GOLOMB_ZEROS = 31
+TRACK_ID = 1
 
 
 def _refuse(code: str):
@@ -132,10 +134,12 @@ class SpsInfo:
     level_idc: int
     width: int
     height: int
+    coded_width: int
+    coded_height: int
 
 
 def parse_sps(nal: bytes) -> SpsInfo:
-    """The profile, level and cropped picture size of an SPS NAL unit (7.3.2.1.1)."""
+    """The profile, level, cropped and coded picture size of an SPS NAL unit (7.3.2.1.1)."""
     if len(nal) < 4 or nal[0] & 0x9F != 0x07:
         _refuse("SEGMENT_PARAMETER_SET_INVALID")
     bits = _Bits(_rbsp(nal[1:]))
@@ -193,11 +197,13 @@ def parse_sps(nal: bytes) -> SpsInfo:
     array = 0 if separate else chroma
     unit_x = 1 if array == 0 else (2 if array in (1, 2) else 1)
     unit_y = (2 - frame_mbs_only) * (1 if array == 0 else (2 if array == 1 else 1))
-    width = width_mbs * 16 - unit_x * (crop[0] + crop[1])
-    height = (2 - frame_mbs_only) * height_units * 16 - unit_y * (crop[2] + crop[3])
+    coded_width = width_mbs * 16
+    coded_height = (2 - frame_mbs_only) * height_units * 16
+    width = coded_width - unit_x * (crop[0] + crop[1])
+    height = coded_height - unit_y * (crop[2] + crop[3])
     if not 1 <= width <= 65535 or not 1 <= height <= 65535:
         _refuse("SEGMENT_PARAMETER_SET_INVALID")
-    return SpsInfo(profile, level, width, height)
+    return SpsInfo(profile, level, width, height, coded_width, coded_height)
 
 
 @dataclass(frozen=True)
@@ -244,6 +250,11 @@ class StructuralH264Fmp4:
             _refuse("SEGMENT_PROFILE_UNSUPPORTED")
         if info.width > self.maximum_width or info.height > self.maximum_height:
             _refuse("SEGMENT_DIMENSIONS_EXCEEDED")
+        # The decoder works on the coded picture, not the cropped one: bound it
+        # too, allowing only the rounding up to whole macroblocks (1080 -> 1088).
+        if (info.coded_width > -(-self.maximum_width // 16) * 16
+                or info.coded_height > -(-self.maximum_height // 16) * 16):
+            _refuse("SEGMENT_DIMENSIONS_EXCEEDED")
         if (info.width, info.height) != (width, height):
             _refuse("SEGMENT_DIMENSIONS_INCONSISTENT")
         moof_offset = len(ftyp.payload) + 8 + len(moov.payload) + 8
@@ -272,6 +283,8 @@ class StructuralH264Fmp4:
         _full(mvhd.payload, 0, 0, 96)
         tkhd, mdia = _boxes(trak.payload, (b"tkhd", b"mdia"))
         body = _full(tkhd.payload, 0, 0x000003, 80)
+        if struct.unpack_from(">I", body, 8)[0] != TRACK_ID:
+            _refuse("SEGMENT_CONTAINER_INVALID")
         width, height = struct.unpack_from(">II", body, 72)
         if width & 0xFFFF or height & 0xFFFF:
             _refuse("SEGMENT_CONTAINER_INVALID")
@@ -285,7 +298,12 @@ class StructuralH264Fmp4:
         vmhd, dinf, stbl = _boxes(minf.payload, (b"vmhd", b"dinf", b"stbl"))
         _full(vmhd.payload, 0, 1, 8)
         (dref,) = _boxes(dinf.payload, (b"dref",))
-        if struct.unpack_from(">I", _full(dref.payload, 0, 0, 4))[0] != 1:
+        body = _full(dref.payload, 0, 0, 4)
+        if struct.unpack_from(">I", body)[0] != 1:
+            _refuse("SEGMENT_CONTAINER_INVALID")
+        # The writer's only entry: an empty 'url ' with flag 1 (media in this file).
+        (url,) = _boxes(body[4:], (b"url ",))
+        if _full(url.payload, 0, 0x000001, 0):
             _refuse("SEGMENT_CONTAINER_INVALID")
         stsd, stts, stsc, stsz, stco = _boxes(stbl.payload,
                                               (b"stsd", b"stts", b"stsc", b"stsz", b"stco"))
@@ -304,12 +322,13 @@ class StructuralH264Fmp4:
         (avcc,) = _boxes(entry[78:], (b"avcC",))
         sps, pps = self._avcc(avcc.payload)
         (trex,) = _boxes(mvex.payload, (b"trex",))
-        _full(trex.payload, 0, 0, 20)
+        if struct.unpack_from(">I", _full(trex.payload, 0, 0, 20))[0] != TRACK_ID:
+            _refuse("SEGMENT_CONTAINER_INVALID")
         return timescale, width, height, sps, pps
 
     @staticmethod
     def _avcc(body):
-        if len(body) < 7 or body[0] != 1 or body[4] != 0xFF or body[5] != 0xE1:
+        if len(body) < 8 or body[0] != 1 or body[4] != 0xFF or body[5] != 0xE1:
             # One SPS, 4-byte NAL lengths: the writer's only form.
             _refuse("SEGMENT_PARAMETER_SET_INVALID")
         length = struct.unpack_from(">H", body, 6)[0]
@@ -330,7 +349,7 @@ class StructuralH264Fmp4:
         _full(mfhd.payload, 0, 0, 4)
         tfhd, tfdt, trun = _boxes(traf.payload, (b"tfhd", b"tfdt", b"trun"))
         track, sample_duration = struct.unpack_from(">II", _full(tfhd.payload, 0, 0x020008, 8))
-        if track != 1 or sample_duration == 0:
+        if track != TRACK_ID or sample_duration == 0:
             _refuse("SEGMENT_CONTAINER_INVALID")
         _full(tfdt.payload, 1, 0, 8)
         body = _full(trun.payload, 0, 0x000601, 8)
