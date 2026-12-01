@@ -9,6 +9,7 @@ import contextlib
 import copy
 import io
 import json
+import sqlite3
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -452,6 +453,31 @@ class AgentRingHeartbeatTests(unittest.TestCase):
         heartbeat = agent.tick()
         self.assertFalse({"ring_storage_pressure", "ring_hard_stop"} & set(heartbeat["node_reasons"]))
 
+
+    def test_a_real_ledger_failure_reaches_the_heartbeat_as_a_hard_stop(self):
+        # PR #441 Codex P1: DiskRing._operation sets STORAGE_HARD_STOP and
+        # raises RingRefused; the monitor keeps that state for the heartbeat.
+        store = MediaStore(self.settings, space=Quota(self.settings.media_root),
+                           stable_device=lambda _expected: True)
+        ring = DiskRing(self.settings, store, ledger_maximum_bytes=LEDGER_BYTES,
+                        authority=AllowControls())
+        ring.configure(RingConfig("duration", 600), ring_profiles(self.settings),
+                       now_us=int(self.now[0] * SECOND), clock_trusted=True)
+        self.session = ClockedSession(self.now)
+        agent = Agent(self.settings, store, session=self.session,
+                      ring=RingMonitor(ring, self.settings),
+                      utc=lambda: self.now[0], monotonic=lambda: self.now[0] - 7000.0)
+        self.addCleanup(agent.close)
+        with mock.patch.object(ring.ledger, "check",
+                               side_effect=sqlite3.OperationalError("disk I/O error")):
+            heartbeats = self.ticks(agent)
+        self.assertEqual(ring.state, "STORAGE_HARD_STOP")
+        last = heartbeats[-1]
+        self.assertIn("ring_hard_stop", last["node_reasons"])
+        self.assertEqual(last["storage"]["state"], "failed")
+        self.assertEqual(last["storage"]["reason"], "ring_hard_stop")
+        self.assertEqual(agent.ring_status["state"], "STORAGE_HARD_STOP")
+        self.assertEqual(agent.ring_status["reason"], "ledger_unavailable")
 
 class CliTests(unittest.TestCase):
     def setUp(self):

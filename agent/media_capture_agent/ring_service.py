@@ -155,7 +155,14 @@ class RingMonitor:
                                                  now_us=now_us, clock_trusted=trusted)
                 status = self.ring.tick(now_us=now_us, clock_trusted=trusted)
             except RingRefused as exc:
-                status = {"state": "degraded", "reason": str(exc)}
+                # A ledger or media refusal leaves the ring itself in a
+                # storage state (``DiskRing._operation``); keep it so the
+                # heartbeat reports the hard stop (PR #441 Codex P1).
+                state = getattr(self.ring, "state", None)
+                if state in _RING_STORAGE_STATES:
+                    status = {"state": state, "reason": getattr(self.ring, "reason", str(exc))}
+                else:
+                    status = {"state": "degraded", "reason": str(exc)}
         summary = {"state": status.get("state", "degraded"),
                    "reason": status.get("reason", "ring_status_unavailable")}
         if summary["reason"] != "not_configured" and self.reconfiguration_required:
