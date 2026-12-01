@@ -31,6 +31,7 @@ Main keeps refusing every segment (``RefuseUnvalidatedSegments``).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import struct
 from typing import Protocol
 
@@ -220,6 +221,33 @@ class SegmentStructure:
     sync_samples: int
     sps: bytes
     pps: bytes
+    # (offset in the segment's data, size) of every sample, in decode order.
+    sample_ranges: tuple = ()
+
+    @property
+    def frame_rate(self) -> tuple[int, int]:
+        """The constant frame rate as a fraction (numerator, denominator)."""
+        sample = self.duration // self.sample_count
+        divisor = math.gcd(self.timescale, sample)
+        return self.timescale // divisor, sample // divisor
+
+
+def annexb_stream(data: bytes, structure: SegmentStructure) -> bytes:
+    """The segment as one Annex B byte stream: SPS, PPS, then every sample.
+
+    Only for data that ``StructuralH264Fmp4.inspect`` accepted (its NAL
+    lengths were checked there); the decoder child reads this on stdin.
+    """
+    code = b"\x00\x00\x00\x01"
+    out = bytearray(code + structure.sps + code + structure.pps)
+    for offset, size in structure.sample_ranges:
+        position, end = offset, offset + size
+        while position < end:
+            length = struct.unpack_from(">I", data, position)[0]
+            out += code
+            out += data[position + 4:position + 4 + length]
+            position += 4 + length
+    return bytes(out)
 
 
 class StructuralH264Fmp4:
@@ -264,7 +292,9 @@ class StructuralH264Fmp4:
         if sum(sizes) != len(mdat.payload):
             _refuse("SEGMENT_SAMPLES_INCONSISTENT")
         position = 0
+        ranges = []
         for index, (size, sample_flags) in enumerate(zip(sizes, flags)):
+            ranges.append((mdat_start + position, size))
             idr = self._sample(mdat.payload[position:position + size])
             if (sample_flags == _SYNC_FLAGS) != idr:
                 _refuse("SEGMENT_SYNC_FLAGS_INCONSISTENT")
@@ -277,7 +307,8 @@ class StructuralH264Fmp4:
         if abs(duration * 1000 // timescale - expected_ms) > frame_ms:
             _refuse("SEGMENT_DURATION_INCONSISTENT")
         return SegmentStructure(info.width, info.height, info.profile_idc, timescale, len(sizes),
-                                duration, sum(item == _SYNC_FLAGS for item in flags), sps, pps)
+                                duration, sum(item == _SYNC_FLAGS for item in flags), sps, pps,
+                                tuple(ranges))
 
     def _moov(self, payload):
         mvhd, trak, mvex = _boxes(payload, (b"mvhd", b"trak", b"mvex"))

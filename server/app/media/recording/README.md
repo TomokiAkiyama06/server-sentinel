@@ -48,9 +48,19 @@ policy, audited codec validator/muxer and authorization prerequisites are wired.
   `mdat`, an IDR first, an SPS within the profile allowlist whose displayed
   and coded (macroblock-rounded) size are within the bound and match the track, and a duration within one frame of the
   segment's interval. Any deviation gets a fixed `RecordingError` code.
-  `ValidatedH264Segments` adds the full-frame decoder (a confined
-  `openh264dec` child; a follow-up). Until that decoder exists, Main keeps
-  `RefuseUnvalidatedSegments`, because structure alone is not decodability.
+  `ValidatedH264Segments` adds the full-frame decoder.
+  `h264_decoder.OpenH264FrameDecoder` decodes every picture in a child started
+  for that segment only: an operator-installed `gst-launch-1.0` with exactly
+  four root-controlled plugins (coreelements, videoparsersbad, openh264,
+  videoconvertscale) and no registry. It runs under `h264_sandbox`, which
+  allows reading only the read-only system paths, denies TCP, and sets memory,
+  core and file-size limits and a parent-death signal. The child has a time
+  limit, and its whole process group is killed afterwards. Each decoded
+  picture leaves as a 16x16 thumbnail, so a segment passes only when the child
+  exits 0 with exactly `sample_count` x 384 bytes. Without Landlock or the
+  packages, the decoder cannot be constructed. Main keeps
+  `RefuseUnvalidatedSegments` until the decoder is wired into the deployment;
+  that needs the packages on the production VM.
 - Call all methods on one owning worker thread; a competing store/process is
   rejected before recovery can alter the first worker's active recordings.
   Upstream must use its bounded media queue and surface every rejected append as
