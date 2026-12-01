@@ -95,7 +95,7 @@
     },
     {
       "path": "web/tests/nodes.test.mjs",
-      "sha256": "sha256:bc2cf59ee45baa364dc15f68fee30b89a32fa3603c5c8599bd3a389c402e2f3d"
+      "sha256": "sha256:6941303d7060b40eaf9928349c335225c6a168ec57e565254238278f5d9f9d39"
     }
   ],
   "inputs": [
