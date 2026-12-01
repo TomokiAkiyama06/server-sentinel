@@ -177,6 +177,8 @@ class CIWorkflowTests(unittest.TestCase):
         self.assertIn("\n        working-directory: agent\n", job)
         # Issue #16 PR B: the real OpenH264 encoder test must run, not skip.
         self.assertIn("\n          AGENT_OPENH264_REQUIRED: '1'\n", job)
+        # PR #439: the generated unit is checked by the runner's systemd 255.
+        self.assertIn("\n          AGENT_SYSTEMD_VERIFY_REQUIRED: '1'\n", job)
         # No setup-python: the system interpreter is the one under test.
         self.assertNotIn("setup-python", job)
 
