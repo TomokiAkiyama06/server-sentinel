@@ -500,6 +500,30 @@ class CompositionTests(MonitoredAccessFixture):
                    storage_reservation=self.admission)
         self.assertIsNone(unmonitored.notification_notice)
 
+    async def test_the_capture_node_view_reads_the_listener_and_registry(self):
+        """Issue #440: the Owner's capture node view is mounted with every
+        human access composition and reads the listener's state word and its
+        registry, dropping the node UUID."""
+        from types import SimpleNamespace
+        from app.monitoring.capture_nodes import CaptureNodeOverview
+
+        check, _, _, _ = checker(clock=self.clock, session_revoker=self.revoker)
+        access = HumanAccess(HumanAccessConfiguration(enabled=True), assets=self.assets,
+                             store=self.store, reservation=check,
+                             ceremonies=PasskeyCeremonies(self.store, self.rp, session_gate=check,
+                                                          clock=self.ceremony_clock))
+        application = create_app(self.settings(), database=self.database, human_access=access,
+                                 storage_reservation=self.admission)
+        read = access.capture_nodes
+        # No `capture_ingest` section.
+        self.assertEqual(CaptureNodeOverview("disabled", ()), read())
+        node = uuid4()
+        application.state.capture_ingest = SimpleNamespace(registry=SimpleNamespace(
+            nodes=lambda: ((node, "degraded", ("ring_hard_stop",)),)))
+        application.state.capture_ingest_state = "running"
+        self.assertEqual(CaptureNodeOverview("running", (("degraded", ("ring_hard_stop",)),)), read())
+        self.assertNotIn(str(node), repr(read()))
+
     async def test_a_monitor_left_out_of_the_runtime_is_refused(self):
         """Codex PR #271 (P2): a monitor installed as a sink but not handed to
         the monitoring runtime would never be drained."""

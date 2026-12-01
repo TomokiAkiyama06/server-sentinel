@@ -20,7 +20,7 @@ from media_capture_agent.ring import DiskRing
 from media_capture_agent.ring_models import PRE, POST, SECOND, RingConfig, RingRefused
 from media_capture_agent.ring_service import ClockTrust, RingMonitor, ring_profiles
 from media_capture_agent.runtime import Agent
-from media_capture_agent.storage import MediaStore
+from media_capture_agent.storage import MediaStore, StorageRefused
 from media_capture_agent.uvc_pipeline import PipelineError
 from tests import support
 from media_capture_agent.health import ClockExchange
@@ -147,10 +147,11 @@ class ClockTrustTests(unittest.TestCase):
 
 
 class FakeRing:
-    def __init__(self, *, config=None, profiles=None, tick_error=None):
+    def __init__(self, *, config=None, profiles=None, tick_error=None, status=None):
         self.config, self.profiles = config, profiles or {}
         self.observed, self.ticks = [], []
         self.tick_error = tick_error
+        self.status = status
 
     def observe_connection(self, **kwargs):
         self.observed.append(kwargs)
@@ -159,6 +160,8 @@ class FakeRing:
         self.ticks.append(kwargs)
         if self.tick_error:
             raise RingRefused(self.tick_error)
+        if self.status is not None:
+            return dict(self.status)
         return {"state": "healthy", "reason": "protection_ready", "extra": "not reported"}
 
     def close(self):
@@ -311,6 +314,98 @@ class AgentLossTests(unittest.TestCase):
             self.agent.close()
         close.assert_called_once()
         self.addCleanup(lambda: None)
+
+
+class AgentRingHeartbeatTests(unittest.TestCase):
+    """Issue #440: the ring's storage states reach the Main in the heartbeat."""
+
+    def setUp(self):
+        self.temporary = ring_temporary_directory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.settings = Settings.parse(with_ring(support.configuration(root)),
+                                       code_root=root / "code")
+        self.now = [7200.0]
+
+    def agent(self, status, *, store=None):
+        profiles = {profile.source_id: profile for profile in ring_profiles(self.settings)}
+        self.ring = FakeRing(config=RingConfig("duration", 600), profiles=profiles, status=status)
+        self.session = ClockedSession(self.now)
+        store = store or MediaStore(self.settings, space=Quota(self.settings.media_root),
+                                    stable_device=lambda _expected: True)
+        agent = Agent(self.settings, store, session=self.session,
+                      ring=RingMonitor(self.ring, self.settings),
+                      utc=lambda: self.now[0], monotonic=lambda: self.now[0] - 7000.0)
+        self.addCleanup(agent.close)
+        return agent
+
+    def ticks(self, agent, count=2):
+        for _ in range(count):
+            agent.tick()
+            self.now[0] += 2
+        return self.session.heartbeats
+
+    def test_pressure_and_hard_stop_are_fixed_reasons_from_the_next_heartbeat(self):
+        cases = (
+            ({"state": "STORAGE_PRESSURE", "reason": "ordinary_capacity_exhausted"},
+             "ring_storage_pressure", "degraded"),
+            ({"state": "STORAGE_PRESSURE", "reason": "post_loss_headroom_reduced"},
+             "ring_storage_pressure", "degraded"),
+            ({"state": "STORAGE_HARD_STOP", "reason": "segment_write_refused_at_reserve"},
+             "ring_hard_stop", "failed"),
+            ({"state": "STORAGE_HARD_STOP", "reason": "safety_reserve_unavailable"},
+             "ring_hard_stop", "failed"),
+        )
+        for status, reason, storage in cases:
+            with self.subTest(status=status):
+                first, second = self.ticks(self.agent(status))
+                # The ring advances after the send: the first heartbeat
+                # precedes any ring state.
+                self.assertNotIn(reason, first["node_reasons"])
+                self.assertEqual(first["storage"]["state"], "online")
+                self.assertEqual(second["node_state"], "degraded")
+                self.assertIn(reason, second["node_reasons"])
+                self.assertEqual((second["storage"]["state"], second["storage"]["reason"]),
+                                 (storage, reason))
+                # The free space and reserve stay the media root's; the ring's
+                # detail reason is never sent.
+                self.assertEqual(second["storage"]["safety_reserve_bytes"],
+                                 self.settings.safety_reserve_bytes)
+                self.assertNotIn(status["reason"], json.dumps(second))
+
+    def test_other_ring_states_stay_local(self):
+        for status in ({"state": "healthy", "reason": "protection_ready"},
+                       {"state": "degraded", "reason": "not_configured"},
+                       {"state": "degraded", "reason": "segment_integrity_gap"},
+                       {"state": "degraded", "reason": "clock_uncertain"}):
+            with self.subTest(status=status):
+                agent = self.agent(status)
+                _first, second = self.ticks(agent)
+                self.assertEqual(agent.ring_status["state"], status["state"])
+                self.assertFalse({"ring_storage_pressure", "ring_hard_stop"}
+                                 & set(second["node_reasons"]))
+                self.assertEqual(second["storage"]["state"], "online")
+
+    def test_a_worse_media_root_state_is_kept(self):
+        store = MediaStore(self.settings, space=Quota(self.settings.media_root),
+                           stable_device=lambda _expected: True)
+        agent = self.agent({"state": "STORAGE_PRESSURE", "reason": "ordinary_capacity_exhausted"},
+                           store=store)
+        agent.tick()
+        self.now[0] += 2
+        with mock.patch.object(store, "check", side_effect=StorageRefused("STORAGE_HARD_STOP")):
+            agent.tick()
+        heartbeat = self.session.heartbeats[-1]
+        self.assertEqual(heartbeat["storage"], {"state": "failed", "reason": "STORAGE_HARD_STOP"})
+        self.assertEqual(heartbeat["node_reasons"][:2], ["storage_unavailable", "ring_storage_pressure"])
+
+    def test_the_agent_without_a_ring_sends_no_ring_reason(self):
+        agent = Agent(self.settings, MediaStore(self.settings, space=Quota(self.settings.media_root),
+                                                stable_device=lambda _expected: True),
+                      session=MockSession())
+        self.addCleanup(agent.close)
+        heartbeat = agent.tick()
+        self.assertFalse({"ring_storage_pressure", "ring_hard_stop"} & set(heartbeat["node_reasons"]))
 
 
 class CliTests(unittest.TestCase):

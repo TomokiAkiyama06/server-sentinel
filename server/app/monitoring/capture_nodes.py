@@ -10,7 +10,12 @@ through the same ``NotificationService`` (durable row, optional Slack).
 Notices, by the reason words of a node's latest heartbeat (degraded only):
 
 * ``storage_unavailable`` -> ``capture_node_storage_failure`` at the next
-  tick (the Agent cannot write its ring buffer);
+  tick (the Agent cannot write its ring buffer); Issue #440: also the ring's
+  own ``ring_hard_stop`` (a segment write refused at the safety reserve, or
+  the reserve unavailable) and ``ring_storage_pressure`` (for example the
+  capacity-mode ring full with nothing reclaimable, so new segments are
+  refused, or reduced post-loss headroom), on the same kind, delay and
+  episode: one episode while any of the three lasts;
 * ``storage_device_numbers_stale`` -> ``capture_node_device_numbers_changed``
   once it lasted ``NOTICE_AFTER_SECONDS`` (5 min; Issue #324, the Agent
   counterpart of Main's ``recording_device_numbers_changed``);
@@ -137,6 +142,7 @@ import math
 from typing import Callable
 from uuid import UUID, uuid5
 
+from app.cameras.remote_agent.ingest_wire import KNOWN_NODE_REASONS, OTHER_REASON
 from app.notifications.service import DeliveryResult, NotificationKind, NotificationService
 
 
@@ -166,10 +172,14 @@ HOURLY_LIMIT = 4
 _HOUR = 3600.0
 _NAMESPACE = UUID("7b0c55a4-4f3e-5d4b-9c55-2f1a8e5d0c14")
 _LISTENER = "listener"
+# Issue #440: the Agent's media root refused, or its ring in
+# STORAGE_HARD_STOP / STORAGE_PRESSURE.
+_STORAGE_FAILURE_REASONS = frozenset({"storage_unavailable", "ring_hard_stop",
+                                      "ring_storage_pressure"})
 # (kind, delay, matches the reasons of a degraded heartbeat)
 _NODE_NOTICES: tuple[tuple[NotificationKind, float, Callable[[tuple[str, ...]], bool]], ...] = (
     (NotificationKind.CAPTURE_NODE_STORAGE_FAILURE, 0.0,
-     lambda reasons: "storage_unavailable" in reasons),
+     lambda reasons: not _STORAGE_FAILURE_REASONS.isdisjoint(reasons)),
     (NotificationKind.CAPTURE_NODE_DEVICE_NUMBERS_CHANGED, NOTICE_AFTER_SECONDS,
      lambda reasons: "storage_device_numbers_stale" in reasons),
     (NotificationKind.CAPTURE_NODE_CLOCK_DEGRADED, NOTICE_AFTER_SECONDS,
@@ -662,3 +672,49 @@ class CaptureNodeHealthMonitor:
             self._credential[key] = _Episode(
                 kind, 0.0, now, now, reached=True,
                 subject=credential_subject(node, not_after), not_after=not_after)
+
+
+# Issue #440: the Owner's capture node view (``GET /api/monitoring/capture-nodes``,
+# ``app.auth.human_surface``). The listener's state word (``main.py``:
+# ``disabled`` without a ``capture_ingest`` section) and, per known node, its
+# §5.8 state and the latest heartbeat's fixed reason words. Value-free like
+# the notices: no node UUID, address, byte count, time or free text.
+CAPTURE_LISTENER_STATES = frozenset({"disabled", "starting", "running", "unavailable", "stopped"})
+CAPTURE_NODE_STATES = ("degraded", "offline", "online")
+CAPTURE_NODE_REASONS = KNOWN_NODE_REASONS | {OTHER_REASON}
+# The registry's own default bound (``CaptureIngestLimits.maximum_nodes``).
+MAXIMUM_OVERVIEW_NODES = 64
+
+
+@dataclass(frozen=True)
+class CaptureNodeOverview:
+    listener: str
+    # (state, reasons) per node, sorted: degraded first, then offline, online.
+    nodes: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def capture_node_overview(listener: object, nodes: object) -> CaptureNodeOverview:
+    """The Owner's value-free view of the listener and its known nodes.
+
+    ``nodes`` is ``CaptureNodeHealthRegistry.nodes()``: ``(node_id, state,
+    reasons)``. The node UUID is dropped here. Anything outside the fixed
+    vocabulary (a state, a reason word, more nodes than the bound) raises
+    ``ValueError``: the route answers the generic denial rather than a
+    partial or guessed view.
+    """
+    if type(listener) is not str or listener not in CAPTURE_LISTENER_STATES:
+        raise ValueError("capture listener state is invalid")
+    items = tuple(nodes)
+    if len(items) > MAXIMUM_OVERVIEW_NODES:
+        raise ValueError("too many capture nodes")
+    view = []
+    for _node, state, reasons in items:
+        reasons = tuple(reasons)
+        if (type(state) is not str or state not in CAPTURE_NODE_STATES
+                or any(type(reason) is not str or reason not in CAPTURE_NODE_REASONS
+                       for reason in reasons)
+                or len(set(reasons)) != len(reasons)):
+            raise ValueError("capture node health is invalid")
+        view.append((state, reasons))
+    view.sort(key=lambda entry: (CAPTURE_NODE_STATES.index(entry[0]), entry[1]))
+    return CaptureNodeOverview(listener, tuple(view))

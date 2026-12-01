@@ -81,10 +81,23 @@ class UnconfiguredIngestSession(UnpairedSession):
         raise ConnectionError("main_ingest_unconfigured")
 
 
+# Issue #440: the ring states the heartbeat reports, with the fixed node
+# reason and the storage state each one sets at least. Only existing heartbeat
+# fields carry them (a node reason word and the storage state), so a Main that
+# does not know the word yet keeps it as ``other`` and still accepts the
+# heartbeat. The ring's own detail reason stays in the local status line.
+RING_NODE_REASONS = {
+    "STORAGE_PRESSURE": ("ring_storage_pressure", "degraded"),
+    "STORAGE_HARD_STOP": ("ring_hard_stop", "failed"),
+}
+_STORAGE_SEVERITY = {"online": 0, "degraded": 1, "failed": 2}
+
+
 class Agent:
     # Issue #16: an optional ``ring_service.RingMonitor``; its state after
-    # each tick is ``ring_status`` (local status only, not the heartbeat).
-    # Class defaults keep instances built without ``__init__`` (the server's
+    # each tick is ``ring_status`` (the local status line). Issue #440: the
+    # next heartbeat reports its ``STORAGE_PRESSURE`` / ``STORAGE_HARD_STOP``
+    # (``RING_NODE_REASONS``). Class defaults keep instances built without ``__init__`` (the server's
     # heartbeat contract test) valid.
     ring = None
     ring_status = None
@@ -148,6 +161,16 @@ class Agent:
         except StorageRefused as exc:
             reasons.append("storage_unavailable")
             storage = {"state": "failed", "reason": str(exc)}
+        # Issue #440: the ring state after the previous heartbeat (the ring
+        # advances after each send, ``RingMonitor.after_heartbeat``), so it
+        # reaches the Main one interval late. Other ring states (not
+        # configured, integrity gaps, clock) stay local.
+        ring_state = self.ring_status.get("state") if isinstance(self.ring_status, dict) else None
+        if ring_state in RING_NODE_REASONS:
+            ring_reason, ring_storage = RING_NODE_REASONS[ring_state]
+            reasons.append(ring_reason)
+            if _STORAGE_SEVERITY[storage["state"]] < _STORAGE_SEVERITY[ring_storage]:
+                storage["state"], storage["reason"] = ring_storage, ring_reason
         # Capture adapters report individual source failures; a programming error
         # is not swallowed and must reach the service supervisor as a failure.
         sources = self.capture.poll()

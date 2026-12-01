@@ -515,6 +515,19 @@ def create_app(settings: Settings, *, database: Database | None = None,
             # route stays the generic denial ("could not be checked").
             human_access.attach_notification_notice(
                 lambda: monitoring_runtime.status.notification_cause)
+        from app.monitoring.capture_nodes import capture_node_overview
+
+        def capture_nodes_view():
+            # Issue #440: the Owner's capture node view. `application` is
+            # bound below; the listener and its in-memory registry are read
+            # like the capture node monitor's provider (lock-protected, no
+            # I/O). Without a `capture_ingest` section the listener is
+            # `disabled` and no node is known.
+            server = application.state.capture_ingest
+            return capture_node_overview(application.state.capture_ingest_state,
+                                         () if server is None else server.registry.nodes())
+
+        human_access.attach_capture_nodes(capture_nodes_view)
     # Issue #14: the dedicated capture ingest listener, from the deployment's
     # `capture_ingest` section (`remote_agent.ingest_config`). Its acceptor
     # reads this application's pairing ledger on every connection and frame;
@@ -1340,8 +1353,10 @@ def create_app(settings: Settings, *, database: Database | None = None,
     # Internal only (Issue #14): the capture ingest listener and its state
     # word (`disabled` without the deployment section, `unavailable` when its
     # material did not load or its bind is being retried, then `running` /
-    # `stopped`). No human route reads either; the monitoring runtime's
-    # capture node monitor reads both for the Owner notices (Issue #14).
+    # `stopped`). The monitoring runtime's capture node monitor reads both
+    # for the Owner notices (Issue #14); the only human route that reads
+    # them is the Owner's value-free capture node view (Issue #440:
+    # states and fixed reason words, never a node UUID).
     application.state.capture_ingest = None
     application.state.capture_ingest_state = (
         "unavailable" if capture_ingest_unavailable

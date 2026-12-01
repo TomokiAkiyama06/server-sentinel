@@ -68,8 +68,11 @@ class Session:
         self.sent.append(json.loads(json.dumps(heartbeat)))
 
 
-def real_heartbeat(*, store=None, capture=None, session=None):
+def real_heartbeat(*, store=None, capture=None, session=None, ring_status=None):
     instance = agent.runtime.Agent.__new__(agent.runtime.Agent)
+    if ring_status is not None:
+        # Issue #440: the ring's state after the previous heartbeat.
+        instance.ring_status = ring_status
     instance.settings = SimpleNamespace(
         node_id=NODE, safety_reserve_bytes=4096, clock_offset_limit_seconds=2,
         clock_uncertainty_limit_seconds=0.5, clock_step_limit_seconds=0.1)
@@ -103,6 +106,43 @@ class AgentHeartbeatContractTests(unittest.TestCase):
         parsed = parse_heartbeat(real_heartbeat(store=Store(stale=True)))
         self.assertEqual(parsed.storage_state, "degraded")
         self.assertIn("storage_device_numbers_stale", parsed.reasons)
+
+    def test_ring_storage_pressure_and_hard_stop(self):
+        # Issue #440: the Agent ring's storage states as fixed node reasons.
+        for ring_status, reason, storage in (
+                ({"state": "STORAGE_PRESSURE", "reason": "ordinary_capacity_exhausted",
+                  "clock_trusted": True}, "ring_storage_pressure", "degraded"),
+                ({"state": "STORAGE_HARD_STOP", "reason": "segment_write_refused_at_reserve",
+                  "clock_trusted": True}, "ring_hard_stop", "failed"),
+                ({"state": "STORAGE_HARD_STOP", "reason": "safety_reserve_unavailable",
+                  "clock_trusted": False}, "ring_hard_stop", "failed")):
+            with self.subTest(ring_status=ring_status):
+                parsed = parse_heartbeat(real_heartbeat(ring_status=ring_status))
+                self.assertEqual((parsed.node_state, parsed.storage_state, parsed.reasons),
+                                 ("degraded", storage, (reason,)))
+        healthy = parse_heartbeat(real_heartbeat(
+            ring_status={"state": "healthy", "reason": "protection_ready", "clock_trusted": True}))
+        self.assertEqual((healthy.node_state, healthy.storage_state), ("online", "online"))
+
+    def test_a_main_without_the_ring_words_still_accepts_the_heartbeat(self):
+        # Issue #440 compatibility: Main 0.4.0 (production) has the same
+        # schema check but not the ring words. With its vocabulary the new
+        # heartbeat is accepted, the words are kept as `other` and the node
+        # and its storage are degraded; nothing is refused.
+        from unittest import mock
+        from app.cameras.remote_agent import ingest_wire
+        main_0_4_0 = frozenset({
+            "storage_unavailable", "storage_device_numbers_stale", "capture_unconfigured",
+            "pairing_required", "main_unavailable", "clock_unavailable", "clock_invalid",
+            "clock_step", "clock_uncertain", "clock_offset",
+        })
+        with mock.patch.object(ingest_wire, "KNOWN_NODE_REASONS", main_0_4_0):
+            for state, storage in (("STORAGE_PRESSURE", "degraded"), ("STORAGE_HARD_STOP", "failed")):
+                with self.subTest(state=state):
+                    parsed = parse_heartbeat(real_heartbeat(
+                        ring_status={"state": state, "reason": "synthetic", "clock_trusted": True}))
+                    self.assertEqual((parsed.node_state, parsed.storage_state, parsed.reasons),
+                                     ("degraded", storage, ("other",)))
 
     def test_unconfigured_capture_unreachable_main_and_clock_reasons(self):
         parsed = parse_heartbeat(real_heartbeat(

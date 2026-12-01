@@ -103,6 +103,35 @@ class MonitorTests(MonitorFixture, unittest.TestCase):
         self.drain(AT + timedelta(hours=1))
         self.assertEqual(self.kinds(), [STORAGE.value, STORAGE.value])
 
+    def test_the_ring_storage_states_are_storage_failures(self):
+        # Issue #440: the Agent ring's STORAGE_HARD_STOP / STORAGE_PRESSURE
+        # take the existing storage failure path (at once, once per episode).
+        for reason in ("ring_hard_stop", "ring_storage_pressure"):
+            with self.subTest(reason=reason):
+                self.texts()
+                self.sink.rows.clear()
+                self.provider.nodes.clear()
+                node = uuid4()
+                self.provider.set(node, "degraded", reason)
+                status = self.drain()
+                self.assertEqual(self.kinds(), [STORAGE.value])
+                self.assertEqual(status.notable_degraded_nodes, 1)
+                self.advance(600)
+                self.drain()
+                self.assertEqual(self.kinds(), [STORAGE.value])
+
+    def test_ring_reasons_beside_a_media_root_refusal_are_one_episode(self):
+        self.provider.set(self.node, "degraded", "ring_storage_pressure")
+        self.drain()
+        # The ring worsens, then the media root is refused too: still the
+        # same storage failure episode, not a second notice.
+        self.provider.set(self.node, "degraded", "ring_hard_stop")
+        self.drain()
+        self.provider.set(self.node, "degraded", "storage_unavailable", "ring_hard_stop")
+        self.drain()
+        self.assertEqual(self.kinds(), [STORAGE.value])
+        self.assertEqual(self.texts(), ["ServerSentinel critical alert: capture_node_storage_failure"])
+
     def test_renumbered_disk_and_clock_wait_five_minutes(self):
         for kind, reason in ((NUMBERS, "storage_device_numbers_stale"),
                              (CLOCK, "clock_offset"), (CLOCK, "clock_uncertain")):

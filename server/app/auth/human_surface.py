@@ -136,6 +136,18 @@ WebSocket and error path gets the same generic denial):
   count, a time or which notification. The
   Web polls it in the background, so it never extends the session's idle
   expiry (``touch=False``, Codex PR #388).
+- the Owner's capture node view (Issue #440), mounted only when the
+  embedder attached its reader (``HumanAccess.attach_capture_nodes``;
+  otherwise the generic denial): ``GET /api/monitoring/capture-nodes``
+  (``OWNER_READ``) answers ``200 {"listener": <word>, "nodes": [{"state":
+  <word>, "reasons": [<word>, ...]}, ...]}``: the capture ingest listener's
+  state word (``disabled`` without a ``capture_ingest`` section) and every
+  node known to this process, with its state (``online`` / ``degraded`` /
+  ``offline``) and the fixed reason words of its latest heartbeat
+  (``ingest_wire.KNOWN_NODE_REASONS`` or ``other``), for example the ring's
+  ``ring_storage_pressure`` / ``ring_hard_stop``. No node UUID, address,
+  byte count or time; a value outside that vocabulary or a reader failure
+  is the generic denial.
 
 The four ceremony routes run before a credential exists (AUTH-013). Each is
 rate-limited per verified proxy identity before the request body is parsed
@@ -230,6 +242,7 @@ from app.media.live.frame_pull import LiveFrameService
 from app.monitoring.cameras import (
     CAMERA_OFFLINE_CAUSES, CAMERA_OFFLINE_NOTIFIED, CAMERA_OFFLINE_UNVERIFIED,
 )
+from app.monitoring.capture_nodes import CaptureNodeOverview, capture_node_overview
 from app.notifications.service import (
     NOTIFICATION_CAUSES, NOTIFICATIONS_DELIVERED, NOTIFICATIONS_UNVERIFIED,
 )
@@ -281,6 +294,8 @@ SCENE_SOURCES_PATH = "/api/scene/sources"
 CAMERA_OFFLINE_NOTICE_PATH = "/api/monitoring/camera-offline"
 # Issue #301 follow-up: the Owner's notification destination notice.
 NOTIFICATION_NOTICE_PATH = "/api/monitoring/notifications"
+# Issue #440: the Owner's capture node view.
+CAPTURE_NODES_PATH = "/api/monitoring/capture-nodes"
 MAX_CALIBRATE_BODY = 128
 MAX_LIVE_OPEN_BODY = 128
 MAX_OPTIONS_BODY = 1024
@@ -519,6 +534,10 @@ ROUTES: tuple[Route, ...] = (
     # Server at all. OWNER_READ like the camera offline notice: deployment
     # configuration and delivery health are the Owner's alone.
     Route("GET", _exact(NOTIFICATION_NOTICE_PATH), Requirement.OWNER_READ, "_notification_notice",
+          mutating=False, csrf=False, body_limit=0),
+    # Issue #440: the capture nodes' health (state and fixed reason words).
+    # OWNER_READ: node health is deployment state, the Owner's alone.
+    Route("GET", _exact(CAPTURE_NODES_PATH), Requirement.OWNER_READ, "_capture_nodes",
           mutating=False, csrf=False, body_limit=0),
 )
 
@@ -859,6 +878,9 @@ class HumanAccess:
         # Optional component (``attach_notification_notice``, Issue #301
         # follow-up): without it the notice route is the generic denial.
         self.notification_notice: Callable[[], str] | None = None
+        # Optional component (``attach_capture_nodes``, Issue #440): without
+        # it the capture node route is the generic denial.
+        self.capture_nodes: Callable[[], CaptureNodeOverview] | None = None
         # S7 interim live (optional component, ``attach_live``): without it
         # every live route is the generic denial.
         self.live: LiveFrameService | None = None
@@ -947,6 +969,22 @@ class HumanAccess:
         if self.notification_notice is not None and self.notification_notice is not read:
             raise HumanAccessUnavailable()
         self.notification_notice = read
+
+    def attach_capture_nodes(self, read: Callable[[], CaptureNodeOverview]) -> None:
+        """Mount the Owner's capture node view over ``read`` (Issue #440).
+
+        ``read()`` answers a ``CaptureNodeOverview``
+        (``capture_nodes.capture_node_overview``): the ingest listener's state
+        word and each known node's state and fixed reason words, without a
+        node UUID. It must be quick and never block: it runs on a worker
+        thread inside ``admit`` of the authorization's epoch. Attached once;
+        another reader is refused.
+        """
+        if not callable(read):
+            raise HumanAccessUnavailable()
+        if self.capture_nodes is not None and self.capture_nodes is not read:
+            raise HumanAccessUnavailable()
+        self.capture_nodes = read
 
     def _attach_live(self, live: LiveFrameService) -> None:
         previous = self.live
@@ -1949,6 +1987,43 @@ class HumanSurface:
             raise _Denied()
         await self._json(request.send, 200,
                          {"cause": None if value == NOTIFICATIONS_DELIVERED else value})
+
+    async def _capture_nodes(self, request: _Request) -> None:
+        """``GET /api/monitoring/capture-nodes`` (``OWNER_READ``, Issue #440).
+
+        Read inside ``admit`` of the authorization's epoch after the Owner
+        session was read again, like the notices. The Owner opens the view
+        (no background sampling), so the read renews the idle expiry as any
+        other Owner read. ``200 {"listener": <word>, "nodes": [{"state":
+        <word>, "reasons": [<word>, ...]}, ...]}``; the reader's value is
+        validated again here, and anything outside the fixed vocabulary or a
+        reader failure is the generic denial. No node UUID, address, byte
+        count or time.
+        """
+        read = self.access.capture_nodes
+        if read is None:
+            raise _Denied()
+        authorized = await self._authorize(request, Requirement.OWNER_READ)
+        access = self.access
+
+        def answer():
+            with access.admit(authorized.epoch):
+                access.store.require_owner_read_session(authorized.session)
+                value = read()
+            if not isinstance(value, CaptureNodeOverview):
+                raise ValueError("capture node view is invalid")
+            # Re-checked: the same vocabulary and bound as the reader's.
+            return capture_node_overview(value.listener,
+                                         ((None, state, reasons) for state, reasons in value.nodes))
+
+        try:
+            value = await asyncio.to_thread(answer)
+        except Exception:
+            raise _Denied() from None
+        await self._json(request.send, 200, {
+            "listener": value.listener,
+            "nodes": [{"state": state, "reasons": list(reasons)} for state, reasons in value.nodes],
+        })
 
     async def _scene_calibrate(self, request: _Request) -> None:
         """``POST /api/scene/sources/<source>/calibration`` (``OWNER_OP``, CSRF).

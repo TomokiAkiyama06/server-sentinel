@@ -30,9 +30,11 @@ connects it to the service loop:
 
 The ring keeps its "connected" flag in memory, so a loss that happens while
 the Agent itself is restarting is not detected as a loss (documented in
-``agent/docs/RING_BUFFER.md``). Ring state goes to the local status line only:
-the Main's heartbeat schema is strict, so a ring summary in the heartbeat
-waits for the Main side (PR E).
+``agent/docs/RING_BUFFER.md``). The ring state goes to the local status line.
+Issue #440: ``STORAGE_PRESSURE`` and ``STORAGE_HARD_STOP`` also reach the Main
+as the fixed node reasons ``ring_storage_pressure`` / ``ring_hard_stop`` in the
+next heartbeat (``runtime.RING_NODE_REASONS``); the detail reason and every
+other ring state stay local.
 """
 from __future__ import annotations
 

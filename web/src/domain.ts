@@ -191,6 +191,31 @@ export type CameraOfflineCause = 'not_configured' | 'delivery_failed';
  *  reach it. */
 export type NotificationCause = 'not_configured' | 'delivery_failed';
 
+/** The capture ingest listener's state word (Issue #440): `disabled` without a
+ *  `capture_ingest` deployment section. */
+export const captureListenerStates = ['disabled', 'starting', 'running', 'unavailable', 'stopped'] as const;
+export type CaptureListenerState = typeof captureListenerStates[number];
+export const captureNodeStates = ['online', 'degraded', 'offline'] as const;
+export type CaptureNodeState = typeof captureNodeStates[number];
+/** The Main's fixed node reason vocabulary (`ingest_wire.KNOWN_NODE_REASONS`
+ *  plus `other`). `ring_storage_pressure` / `ring_hard_stop` are the Agent
+ *  ring's STORAGE_PRESSURE / STORAGE_HARD_STOP (Issue #440). */
+export const captureNodeReasons = ['storage_unavailable', 'storage_device_numbers_stale',
+  'ring_storage_pressure', 'ring_hard_stop', 'capture_unconfigured', 'pairing_required',
+  'main_unavailable', 'clock_unavailable', 'clock_invalid', 'clock_step', 'clock_uncertain',
+  'clock_offset', 'other'] as const;
+export type CaptureNodeReason = typeof captureNodeReasons[number];
+/** One known capture node: no node id, address, byte count or time. */
+export interface CaptureNodeHealth {
+  state: CaptureNodeState;
+  reasons: readonly CaptureNodeReason[];
+}
+/** `GET /api/monitoring/capture-nodes` (`OWNER_READ`, Issue #440). */
+export interface CaptureNodesView {
+  listener: CaptureListenerState;
+  nodes: readonly CaptureNodeHealth[];
+}
+
 export interface DashboardServices {
   loadSession(signal: AbortSignal): Promise<Session>;
   /** Owner access administration (Issue #10 phase 2 S4b routes A1-A6). The
@@ -221,6 +246,10 @@ export interface DashboardServices {
    *  configured, a delivery since this Main Server start did not reach it);
    *  `null` otherwise. */
   loadNotificationNotice?(signal: AbortSignal): Promise<NotificationCause | null>;
+  /** The Owner's capture node view (Issue #440, `GET /api/monitoring/capture-nodes`):
+   *  the ingest listener's state and every node known since this Main Server
+   *  start, with its state and fixed reason words. */
+  loadCaptureNodes?(signal: AbortSignal): Promise<CaptureNodesView>;
   /** The Owner's step-up ceremony (S3): a fresh user-verified assertion of
    *  this session's own passkey. Resolves only when the server accepted it. */
   stepUp?(signal: AbortSignal): Promise<void>;

@@ -178,8 +178,10 @@ class CaptureNodeHealthRegistry:
     def nodes(self) -> tuple[tuple[UUID, str, tuple[str, ...]], ...]:
         """``(node_id, state, reasons)`` of every known node, for the Owner notices.
 
-        Only the monitoring worker reads it (``app.monitoring.capture_nodes``);
+        The monitoring worker reads it (``app.monitoring.capture_nodes``);
         the node UUID names an episode there and never leaves the process.
+        The Owner's capture node view (Issue #440) reads it too and drops
+        the UUID (``capture_nodes.capture_node_overview``).
         ``reasons`` are the latest heartbeat's fixed words (empty when it
         reported none, or without a heartbeat yet).
         """

@@ -1202,6 +1202,22 @@ local record.
   unwritable on the capture host and restored afterwards): Slack receives
   `capture_node_storage_failure` within one monitoring tick, once; no notice
   for `capture_unconfigured`, and none on recovery;
+- [ ] Agent ring state (Issue #440; mock-verified only so far): on a disposable
+  test capture host (never the production capture host or its shared media
+  disk), configure the ring in `capacity` mode with a value smaller than a few
+  segments so it reaches `STORAGE_PRESSURE` (`ordinary_capacity_exhausted`):
+  the Agent's local status line shows the ring state, and within one heartbeat
+  interval more the Owner's Nodes view shows the node `degraded` with
+  "録画容量不足" / "Recording capacity short" and the alert above the list;
+  Slack receives one `capture_node_storage_failure` within one monitoring
+  tick, and none on recovery (reconfigure the ring larger). Fill the test
+  filesystem up to the safety reserve (for example with a large file,
+  removed afterwards) so the ring reports `STORAGE_HARD_STOP`: the Nodes view
+  shows "録画停止" / "Recording stopped", and no second Slack notice while the
+  same episode lasts. A non-Owner session gets the generic not-found response
+  for `GET /api/monitoring/capture-nodes`, and the view shows no node UUID or
+  address. Against a Main 0.4.0 (before this change), the same Agent stays
+  connected and the node is `degraded` with `other` (no heartbeat refused);
 - [ ] heartbeat loss (Issue #397): stop the Agent service on the capture host
   for more than 6 min: Slack receives one `capture_node_heartbeat_lost`;
   start it again: no recovery notice. Restart the Main with the Agent

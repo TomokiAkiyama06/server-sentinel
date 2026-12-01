@@ -73,8 +73,16 @@ Known limits:
   it reports `not_configured` and no loss can be protected.
 - While the ledger's committed profiles differ from the deployment's, it
   reports `ring_reconfiguration_required`.
-- The ring state appears only in the local status line (`"ring"`). A summary
-  in the heartbeat to the Main waits for PR E.
+- The ring state appears in the local status line (`"ring"`). Issue #440:
+  `STORAGE_PRESSURE` and `STORAGE_HARD_STOP` also go to the Main in the next
+  heartbeat, as the fixed node reasons `ring_storage_pressure` (storage state
+  at least `degraded`) and `ring_hard_stop` (storage state `failed`). The ring
+  advances after each heartbeat, so the Main sees the state one heartbeat
+  interval late. The detail reason (for example `ordinary_capacity_exhausted`
+  or `segment_write_refused_at_reserve`) and the other ring states (not
+  configured, integrity gaps, clock) stay local. Only existing heartbeat
+  fields are used: a Main that does not know the words (0.4.0) keeps them as
+  `other`, accepts the heartbeat and shows the node degraded.
 - Until PR C2, nothing was appended to the ring.
 
 ## Recording (Issue #16 PR C2)
