@@ -908,3 +908,38 @@ raise SystemExit(1)
         with self.assertRaises(ValueError):
             render_unit(Path("/opt/example/agent"), Path("/etc/example/config.json"),
                         self.settings, "synthetic", 123, ["/dev/snd/pcmC0D0c"])
+
+    def test_unit_sandbox_directives(self):
+        # Owner approval 2026-12-01: additional systemd sandboxing.
+        unit = render_unit(Path("/opt/example/0.1.0/media-capture-agent"),
+                           Path("/etc/example/config.json"), self.settings, "synthetic", 123)
+        lines = unit.splitlines()
+        for directive in ("SystemCallArchitectures=native",
+                          "SystemCallFilter=~@privileged",
+                          "SystemCallErrorNumber=EPERM",
+                          "RestrictNamespaces=true",
+                          "RestrictRealtime=true",
+                          "ProtectKernelLogs=true",
+                          "ProtectClock=true",
+                          "ProtectHostname=true",
+                          "ProtectProc=invisible",
+                          "ProcSubset=pid",
+                          "PrivateIPC=true",
+                          "RemoveIPC=true"):
+            self.assertIn(directive, lines)
+        # uvc_sandbox needs the Landlock calls, which @system-service lacks.
+        allowed = [line for line in lines if line.startswith("SystemCallFilter=@")]
+        self.assertEqual(len(allowed), 1)
+        self.assertEqual(allowed[0].split("=", 1)[1].split(),
+                         ["@system-service", "landlock_create_ruleset",
+                          "landlock_add_rule", "landlock_restrict_self"])
+        # The deny list comes after the allow list and never removes Landlock.
+        self.assertLess(lines.index(allowed[0]), lines.index("SystemCallFilter=~@privileged"))
+        # ORC in the encoder child generates code at run time; the ingest
+        # host may be a DNS name.
+        self.assertNotIn("MemoryDenyWriteExecute", unit)
+        self.assertNotIn("IPAddress", unit)
+        self.assertNotIn("@sandbox", unit)
+        # The directives sit in [Service], before [Install].
+        self.assertLess(lines.index("ProcSubset=pid"), lines.index("[Install]"))
+        self.assertGreater(lines.index("ProcSubset=pid"), lines.index("[Service]"))

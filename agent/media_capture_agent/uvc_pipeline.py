@@ -374,6 +374,14 @@ class SubprocessPipeline:
                 return scan.alive
 
     def _scan_group(self, deadline):
+        # The installer's unit sets `ProtectProc=invisible` (hidepid): a
+        # process the Agent may not ptrace-read is absent from /proc, and an
+        # absent member would count as gone. The group's members stay visible
+        # only while they run as the Agent's account (no_new_privs from the
+        # unit and `uvc_sandbox`, no setuid/setgid executable, no credential
+        # change) and never clear their dumpable flag (no
+        # PR_SET_DUMPABLE=0). Breaking any of these needs this scan revisited.
+        # `ProcSubset=pid` keeps every /proc/<pid>/stat read here.
         pgid = self.process.pid
         try:
             entries = os.listdir(self._proc_root)

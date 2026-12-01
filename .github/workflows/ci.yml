@@ -250,6 +250,8 @@ jobs:
     # Issue #16 PR B: the same job installs the distribution GStreamer and
     # OpenH264 plugins a capture host uses, and AGENT_OPENH264_REQUIRED=1 makes
     # the real (synthetic test pattern) encoder test fail instead of skip.
+    # PR #439: AGENT_SYSTEMD_VERIFY_REQUIRED=1 runs `systemd-analyze verify`
+    # (the runner's systemd 255, as on the capture host) on the generated unit.
     needs: repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -277,6 +279,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
           PYTHONFAULTHANDLER: '1'
           AGENT_OPENH264_REQUIRED: '1'
+          AGENT_SYSTEMD_VERIFY_REQUIRED: '1'
         run: /usr/bin/python3 -s -m unittest discover -s tests -p 'test_*.py' -v
       # Issue #313 (D13): Main's recording decoder child (openh264dec under the
       # Landlock helper) on the same distribution packages. These tests use

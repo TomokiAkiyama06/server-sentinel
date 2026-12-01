@@ -3681,6 +3681,53 @@ Capture:
 
 Publish only pass/fail summaries.
 
+### Agent unit sandbox hardening (Owner approval 2026-12-01; pending physical execution)
+
+The generated unit adds `SystemCallArchitectures=native`,
+`SystemCallFilter=@system-service` plus the three Landlock calls,
+`SystemCallFilter=~@privileged`, `SystemCallErrorNumber=EPERM`,
+`RestrictNamespaces=`, `RestrictRealtime=`, `ProtectKernelLogs=`,
+`ProtectClock=`, `ProtectHostname=`, `ProtectProc=invisible`,
+`ProcSubset=pid`, `PrivateIPC=` and `RemoveIPC=`. CI checks only the unit text;
+none of this has run under systemd on the capture host. An installed host keeps
+its old unit until it is installed again (`update` refuses a differing unit; see
+`agent/README.md`), which needs Owner confirmation on the production capture
+host. After that re-install, on the capture host:
+
+- [ ] `systemd-analyze verify` and `systemd-analyze security media-capture-agent.service`
+  (record the exposure; 4.6 before this change) and `systemctl --version`
+  (Ubuntu 24.04: 255);
+- [ ] `--check` (the `ExecStartPre=`) passes and the service starts; the
+  journal shows no `SystemCallFilter` / EPERM-related failure, no
+  `audit: type=1326` (seccomp) line for the service, and no storage refusal
+  (`/proc/self/mountinfo`, fdinfo, `/dev/disk/by-uuid/` and `/sys/dev/block`
+  remain readable);
+- [ ] every source reaches `video_ready`; `/proc/<child>/status` of the capture
+  and encoder children shows `NoNewPrivs: 1` and `Seccomp: 2`, and the children
+  are not refused by `uvc_sandbox` (Landlock applied: no exit 126);
+- [ ] capture and encoder frame rate and CPU use are unchanged against the
+  measurement before the re-install (the encoder's `videoconvert` keeps ORC,
+  since `MemoryDenyWriteExecute=` is not set);
+- [ ] stopping the service (and SIGKILL of a capture child) still ends the whole
+  process group within the stop timeout, i.e. the `/proc` group scan sees the
+  children (`ProtectProc=invisible`, `ProcSubset=pid`);
+- [ ] ring segments, the SQLite ledger and a protected incident are written as
+  before, and the ingest session, heartbeat and credential renewal reach the Main.
+- [ ] before the re-install, confirm the old unit file and the old installation
+  directory are moved aside (not deleted) and record where; they stay until the
+  checks above passed and the Owner agrees (`rollback` cannot undo the unit, and
+  the new installation has no `previous`).
+- [ ] failure branch: if any check above fails (for example a capture or encoder
+  child exits with EPERM, a seccomp audit line appears, or a source never
+  reaches `video_ready`), stop the service, move the hardened unit and the new
+  installation directory aside (kept for the analysis), move the old ones back,
+  and run `systemctl daemon-reload && sudo -u <service account>
+  <installation>/current/media-capture-agent --config <config> --check &&
+  systemctl restart media-capture-agent.service` (`agent/README.md`); confirm
+  the old unit is active again (`systemctl cat` shows no `SystemCallFilter=`),
+  every source reaches `video_ready` and the Main sees the heartbeat, then
+  report the failing directive and journal lines to the Owner.
+
 ## U. Privacy-safe diagnostic export / support bundle
 
 Run this only on the intended Main Server using synthetic, non-production diagnostic inputs. Do not upload, commit, attach, or paste the generated bundle, its manifest, private deployment data, raw identifiers, monitoring media, credentials, or biometric material into GitHub.
