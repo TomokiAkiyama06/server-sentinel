@@ -36,8 +36,9 @@ monitoring worker, at most one of each per source and process, with no
 source, image or reason in the text.
 The capture-node kinds (Issue #14, Owner decision 2026-11-12,
 `../monitoring/capture_nodes.py`) are immediate: `capture_node_storage_failure`
-(the Agent's media root refused, or its ring in `STORAGE_HARD_STOP` /
-`STORAGE_PRESSURE`, Issue #440) and `capture_ingest_unavailable` as critical alerts,
+(the Agent's media root refused, or its ring in `STORAGE_HARD_STOP` or
+needing reconfiguration; ring `STORAGE_PRESSURE` alone after 5 min, Issue
+#440) and `capture_ingest_unavailable` as critical alerts,
 `capture_node_device_numbers_changed` and `capture_node_clock_degraded` as
 attention notices. `capture_node_heartbeat_lost` (Issue #397) is a critical
 alert: a node with an active pairing credential sent no heartbeat for 5 min.

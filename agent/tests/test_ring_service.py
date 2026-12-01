@@ -221,7 +221,27 @@ class MonitorTests(unittest.TestCase):
         ring = FakeRing(config=RingConfig("duration", 600), profiles={SOURCE: other})
         monitor = RingMonitor(ring, self.settings)
         self.assertTrue(monitor.reconfiguration_required)
-        self.assertEqual(self.heartbeat(monitor)["reason"], "ring_reconfiguration_required")
+        status = self.heartbeat(monitor)
+        self.assertEqual(status["reason"], "ring_reconfiguration_required")
+        self.assertIs(status["reconfiguration_required"], True)
+
+    def test_reconfiguration_never_hides_a_ring_storage_state(self):
+        # PR #441 review: a hard stop or pressure is kept beside the flag.
+        (profile,) = ring_profiles(self.settings)
+        other = type(profile)(SOURCE, 12000, 6000, 5 * SECOND, 100)
+        for state, reason in (("STORAGE_HARD_STOP", "segment_write_refused_at_reserve"),
+                              ("STORAGE_PRESSURE", "ordinary_capacity_exhausted")):
+            with self.subTest(state=state):
+                ring = FakeRing(config=RingConfig("duration", 600), profiles={SOURCE: other},
+                                status={"state": state, "reason": reason})
+                status = self.heartbeat(RingMonitor(ring, self.settings))
+                self.assertEqual((status["state"], status["reason"], status["reconfiguration_required"]),
+                                 (state, reason, True))
+
+    def test_a_matching_ring_has_no_reconfiguration_flag(self):
+        profiles = {profile.source_id: profile for profile in ring_profiles(self.settings)}
+        ring = FakeRing(config=RingConfig("duration", 600), profiles=profiles)
+        self.assertNotIn("reconfiguration_required", self.heartbeat(RingMonitor(ring, self.settings)))
 
 
 class ClockedSession(MockSession):
@@ -385,6 +405,31 @@ class AgentRingHeartbeatTests(unittest.TestCase):
                 self.assertFalse({"ring_storage_pressure", "ring_hard_stop"}
                                  & set(second["node_reasons"]))
                 self.assertEqual(second["storage"]["state"], "online")
+
+    def test_a_ring_that_needs_reconfiguration_is_a_recording_stop(self):
+        # PR #441 review: the recorders do not record while it lasts.
+        (profile,) = ring_profiles(self.settings)
+        other = type(profile)(SOURCE, 12000, 6000, 5 * SECOND, 100)
+        for status, expected in (
+                (None, ["ring_reconfiguration_required"]),
+                ({"state": "STORAGE_HARD_STOP", "reason": "safety_reserve_unavailable"},
+                 ["ring_hard_stop", "ring_reconfiguration_required"]),
+                ({"state": "STORAGE_PRESSURE", "reason": "ordinary_capacity_exhausted"},
+                 ["ring_storage_pressure", "ring_reconfiguration_required"])):
+            with self.subTest(status=status):
+                self.ring = FakeRing(config=RingConfig("duration", 600), profiles={SOURCE: other},
+                                     status=status)
+                self.session = ClockedSession(self.now)
+                agent = Agent(self.settings, MediaStore(self.settings, space=Quota(self.settings.media_root),
+                                                        stable_device=lambda _expected: True),
+                              session=self.session, ring=RingMonitor(self.ring, self.settings),
+                              utc=lambda: self.now[0], monotonic=lambda: self.now[0] - 7000.0)
+                self.addCleanup(agent.close)
+                _first, second = self.ticks(agent)
+                self.assertEqual([reason for reason in second["node_reasons"]
+                                  if reason.startswith("ring_")], expected)
+                self.assertEqual(second["storage"]["state"], "failed")
+                self.assertEqual(second["node_state"], "degraded")
 
     def test_a_worse_media_root_state_is_kept(self):
         store = MediaStore(self.settings, space=Quota(self.settings.media_root),

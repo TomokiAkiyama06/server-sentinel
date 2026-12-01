@@ -90,6 +90,9 @@ RING_NODE_REASONS = {
     "STORAGE_PRESSURE": ("ring_storage_pressure", "degraded"),
     "STORAGE_HARD_STOP": ("ring_hard_stop", "failed"),
 }
+# A ring whose committed profiles differ from the deployment's: nothing is
+# recorded until the Owner reconfigures it (``ring_service``, ``recorder``).
+RING_RECONFIGURATION = ("ring_reconfiguration_required", "failed")
 _STORAGE_SEVERITY = {"online": 0, "degraded": 1, "failed": 2}
 
 
@@ -165,9 +168,16 @@ class Agent:
         # advances after each send, ``RingMonitor.after_heartbeat``), so it
         # reaches the Main one interval late. Other ring states (not
         # configured, integrity gaps, clock) stay local.
-        ring_state = self.ring_status.get("state") if isinstance(self.ring_status, dict) else None
-        if ring_state in RING_NODE_REASONS:
-            ring_reason, ring_storage = RING_NODE_REASONS[ring_state]
+        ring = self.ring_status if isinstance(self.ring_status, dict) else {}
+        ring_reasons = []
+        if ring.get("state") in RING_NODE_REASONS:
+            ring_reasons.append(RING_NODE_REASONS[ring["state"]])
+        if ring.get("reconfiguration_required") is True:
+            # PR #441 review: the recorders do not record until the Owner
+            # reconfigures the ring: a recording stop, reported beside any
+            # ring storage state.
+            ring_reasons.append(RING_RECONFIGURATION)
+        for ring_reason, ring_storage in ring_reasons:
             reasons.append(ring_reason)
             if _STORAGE_SEVERITY[storage["state"]] < _STORAGE_SEVERITY[ring_storage]:
                 storage["state"], storage["reason"] = ring_storage, ring_reason

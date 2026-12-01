@@ -120,6 +120,18 @@ class AgentHeartbeatContractTests(unittest.TestCase):
                 parsed = parse_heartbeat(real_heartbeat(ring_status=ring_status))
                 self.assertEqual((parsed.node_state, parsed.storage_state, parsed.reasons),
                                  ("degraded", storage, (reason,)))
+        # PR #441 review: a ring needing reconfiguration records nothing; it
+        # is reported beside a ring storage state, never instead of it.
+        parsed = parse_heartbeat(real_heartbeat(ring_status={
+            "state": "STORAGE_HARD_STOP", "reason": "safety_reserve_unavailable",
+            "reconfiguration_required": True, "clock_trusted": True}))
+        self.assertEqual((parsed.node_state, parsed.storage_state, parsed.reasons),
+                         ("degraded", "failed", ("ring_hard_stop", "ring_reconfiguration_required")))
+        parsed = parse_heartbeat(real_heartbeat(ring_status={
+            "state": "degraded", "reason": "ring_reconfiguration_required",
+            "reconfiguration_required": True, "clock_trusted": True}))
+        self.assertEqual((parsed.storage_state, parsed.reasons),
+                         ("failed", ("ring_reconfiguration_required",)))
         healthy = parse_heartbeat(real_heartbeat(
             ring_status={"state": "healthy", "reason": "protection_ready", "clock_trusted": True}))
         self.assertEqual((healthy.node_state, healthy.storage_state), ("online", "online"))

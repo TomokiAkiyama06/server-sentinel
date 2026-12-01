@@ -1202,6 +1202,11 @@ local record.
   unwritable on the capture host and restored afterwards): Slack receives
   `capture_node_storage_failure` within one monitoring tick, once; no notice
   for `capture_unconfigured`, and none on recovery;
+- [ ] update order for the Agent ring state (Issue #440): update the Main
+  first, confirm it runs the release with the ring words, then update the
+  Agents. An Agent updated first against a Main 0.4.0 sends words that Main
+  keeps as `other`, which is shown as degraded but never notified, so a ring
+  recording stop would reach no Owner notification until the Main is updated;
 - [ ] Agent ring state (Issue #440; mock-verified only so far): on a disposable
   test capture host (never the production capture host or its shared media
   disk), configure the ring in `capacity` mode with a value smaller than a few
@@ -1209,12 +1214,17 @@ local record.
   the Agent's local status line shows the ring state, and within one heartbeat
   interval more the Owner's Nodes view shows the node `degraded` with
   "録画容量不足" / "Recording capacity short" and the alert above the list;
-  Slack receives one `capture_node_storage_failure` within one monitoring
-  tick, and none on recovery (reconfigure the ring larger). Fill the test
+  Slack receives one `capture_node_storage_failure` once the pressure lasted
+  5 min (within one more monitoring tick), and none on recovery (reconfigure
+  the ring larger). Change the deployment's ring profile without
+  reconfiguring the ring and restart the Agent: the Nodes view shows
+  "録画停止" with the reconfiguration text and Slack receives one notice
+  within one monitoring tick. Fill the test
   filesystem up to the safety reserve (for example with a large file,
   removed afterwards) so the ring reports `STORAGE_HARD_STOP`: the Nodes view
-  shows "録画停止" / "Recording stopped", and no second Slack notice while the
-  same episode lasts. A non-Owner session gets the generic not-found response
+  shows "録画停止" / "Recording stopped"; after a pressure notice of the same
+  episode Slack receives exactly one more notice, and none after that while
+  the episode lasts. A non-Owner session gets the generic not-found response
   for `GET /api/monitoring/capture-nodes`, and the view shows no node UUID or
   address. Against a Main 0.4.0 (before this change), the same Agent stays
   connected and the node is `degraded` with `other` (no heartbeat refused);

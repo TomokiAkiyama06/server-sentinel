@@ -5,7 +5,8 @@
  * the capture ingest listener's state and every node known since this Main
  * Server start: its state and the fixed reason words of its latest heartbeat.
  * The Agent ring's `ring_storage_pressure` (recording capacity short) and
- * `ring_hard_stop` (recording stopped) are called out above the list. There
+ * `ring_hard_stop` / `ring_reconfiguration_required` (recording stopped) are
+ * called out above the list. There
  * is no node id, address, byte count or time to show, so nodes are numbered
  * in the server's order (degraded first). Loaded when the view opens and on
  * the refresh button only: no background sampling.
@@ -14,7 +15,7 @@ import { useEffect, useState } from 'react';
 import type { CaptureNodeHealth, CaptureNodesView, DashboardServices } from '../domain';
 import type { Messages } from '../i18n';
 
-const RING_REASONS = ['ring_hard_stop', 'ring_storage_pressure'] as const;
+const RING_REASONS = ['ring_hard_stop', 'ring_reconfiguration_required', 'ring_storage_pressure'] as const;
 
 export function NodesBody({ view, t }: { view: CaptureNodesView; t: Messages }) {
   const ring = RING_REASONS.filter(reason => view.nodes.some(node => node.reasons.includes(reason)));

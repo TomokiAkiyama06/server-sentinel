@@ -199,9 +199,10 @@ export const captureNodeStates = ['online', 'degraded', 'offline'] as const;
 export type CaptureNodeState = typeof captureNodeStates[number];
 /** The Main's fixed node reason vocabulary (`ingest_wire.KNOWN_NODE_REASONS`
  *  plus `other`). `ring_storage_pressure` / `ring_hard_stop` are the Agent
- *  ring's STORAGE_PRESSURE / STORAGE_HARD_STOP (Issue #440). */
+ *  ring's STORAGE_PRESSURE / STORAGE_HARD_STOP and `ring_reconfiguration_required`
+ *  a ring that records nothing until it is reconfigured (Issue #440). */
 export const captureNodeReasons = ['storage_unavailable', 'storage_device_numbers_stale',
-  'ring_storage_pressure', 'ring_hard_stop', 'capture_unconfigured', 'pairing_required',
+  'ring_storage_pressure', 'ring_hard_stop', 'ring_reconfiguration_required', 'capture_unconfigured', 'pairing_required',
   'main_unavailable', 'clock_unavailable', 'clock_invalid', 'clock_step', 'clock_uncertain',
   'clock_offset', 'other'] as const;
 export type CaptureNodeReason = typeof captureNodeReasons[number];

@@ -124,6 +124,15 @@ test('ring pressure and hard stop are shown as recording capacity short and reco
   }
   assert.match(messages.ja.nodeReason_ring_storage_pressure, /^録画容量不足/);
   assert.match(messages.ja.nodeReason_ring_hard_stop, /^録画停止/);
+  assert.match(messages.ja.nodeReason_ring_reconfiguration_required, /^録画停止/);
+  assert.match(messages.en.nodeReason_ring_reconfiguration_required, /^Recording stopped/);
+  for (const locale of ['ja', 'en']) {
+    const t = messages[locale];
+    const shown = render(createElement(NodesBody, { t, view: { listener: 'running', nodes: [
+      { state: 'degraded', reasons: ['ring_reconfiguration_required'] }] } }));
+    assert.match(shown, /data-node-ring-alert="true"/);
+    assert.match(shown, /data-node-reason="ring_reconfiguration_required" class="node-reason-ring"/);
+  }
   assert.match(messages.en.nodeReason_ring_storage_pressure, /^Recording capacity short/);
   assert.match(messages.en.nodeReason_ring_hard_stop, /^Recording stopped/);
 });

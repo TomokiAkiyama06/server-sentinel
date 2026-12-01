@@ -66,13 +66,15 @@ _MAXIMUM_COUNTER = 2 ** 63 - 1
 # and ``health.py``). Any other word is kept only as ``other``: an Agent never
 # makes the Main hold free text. Issue #440: ``ring_storage_pressure`` and
 # ``ring_hard_stop`` are the Agent ring's ``STORAGE_PRESSURE`` /
-# ``STORAGE_HARD_STOP`` (``runtime.RING_NODE_REASONS``); a Main without them
-# kept them as ``other``, so adding a word never needs a new heartbeat field.
+# ``STORAGE_HARD_STOP`` (``runtime.RING_NODE_REASONS``), and
+# ``ring_reconfiguration_required`` a ring the recorders do not record into
+# until the Owner reconfigures it; a Main without them kept them as ``other``,
+# so adding a word never needs a new heartbeat field.
 KNOWN_NODE_REASONS = frozenset({
     "storage_unavailable", "storage_device_numbers_stale", "capture_unconfigured",
     "pairing_required", "main_unavailable", "clock_unavailable", "clock_invalid",
     "clock_step", "clock_uncertain", "clock_offset",
-    "ring_storage_pressure", "ring_hard_stop",
+    "ring_storage_pressure", "ring_hard_stop", "ring_reconfiguration_required",
 })
 OTHER_REASON = "other"
 NODE_STATES = frozenset({"online", "degraded"})
