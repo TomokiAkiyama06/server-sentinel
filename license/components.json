@@ -92,6 +92,10 @@
     {
       "path": "web/tests/offline_notice.test.mjs",
       "sha256": "sha256:32e21f6891d426b25ea7d10fc6af562cf13c7026b18def4c10d6ae77cdfc1580"
+    },
+    {
+      "path": "web/tests/nodes.test.mjs",
+      "sha256": "sha256:bc2cf59ee45baa364dc15f68fee30b89a32fa3603c5c8599bd3a389c402e2f3d"
     }
   ],
   "inputs": [
