@@ -9,6 +9,7 @@ import contextlib
 import copy
 import io
 import json
+import sqlite3
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -20,7 +21,7 @@ from media_capture_agent.ring import DiskRing
 from media_capture_agent.ring_models import PRE, POST, SECOND, RingConfig, RingRefused
 from media_capture_agent.ring_service import ClockTrust, RingMonitor, ring_profiles
 from media_capture_agent.runtime import Agent
-from media_capture_agent.storage import MediaStore
+from media_capture_agent.storage import MediaStore, StorageRefused
 from media_capture_agent.uvc_pipeline import PipelineError
 from tests import support
 from media_capture_agent.health import ClockExchange
@@ -147,10 +148,11 @@ class ClockTrustTests(unittest.TestCase):
 
 
 class FakeRing:
-    def __init__(self, *, config=None, profiles=None, tick_error=None):
+    def __init__(self, *, config=None, profiles=None, tick_error=None, status=None):
         self.config, self.profiles = config, profiles or {}
         self.observed, self.ticks = [], []
         self.tick_error = tick_error
+        self.status = status
 
     def observe_connection(self, **kwargs):
         self.observed.append(kwargs)
@@ -159,6 +161,8 @@ class FakeRing:
         self.ticks.append(kwargs)
         if self.tick_error:
             raise RingRefused(self.tick_error)
+        if self.status is not None:
+            return dict(self.status)
         return {"state": "healthy", "reason": "protection_ready", "extra": "not reported"}
 
     def close(self):
@@ -218,7 +222,27 @@ class MonitorTests(unittest.TestCase):
         ring = FakeRing(config=RingConfig("duration", 600), profiles={SOURCE: other})
         monitor = RingMonitor(ring, self.settings)
         self.assertTrue(monitor.reconfiguration_required)
-        self.assertEqual(self.heartbeat(monitor)["reason"], "ring_reconfiguration_required")
+        status = self.heartbeat(monitor)
+        self.assertEqual(status["reason"], "ring_reconfiguration_required")
+        self.assertIs(status["reconfiguration_required"], True)
+
+    def test_reconfiguration_never_hides_a_ring_storage_state(self):
+        # PR #441 review: a hard stop or pressure is kept beside the flag.
+        (profile,) = ring_profiles(self.settings)
+        other = type(profile)(SOURCE, 12000, 6000, 5 * SECOND, 100)
+        for state, reason in (("STORAGE_HARD_STOP", "segment_write_refused_at_reserve"),
+                              ("STORAGE_PRESSURE", "ordinary_capacity_exhausted")):
+            with self.subTest(state=state):
+                ring = FakeRing(config=RingConfig("duration", 600), profiles={SOURCE: other},
+                                status={"state": state, "reason": reason})
+                status = self.heartbeat(RingMonitor(ring, self.settings))
+                self.assertEqual((status["state"], status["reason"], status["reconfiguration_required"]),
+                                 (state, reason, True))
+
+    def test_a_matching_ring_has_no_reconfiguration_flag(self):
+        profiles = {profile.source_id: profile for profile in ring_profiles(self.settings)}
+        ring = FakeRing(config=RingConfig("duration", 600), profiles=profiles)
+        self.assertNotIn("reconfiguration_required", self.heartbeat(RingMonitor(ring, self.settings)))
 
 
 class ClockedSession(MockSession):
@@ -312,6 +336,148 @@ class AgentLossTests(unittest.TestCase):
         close.assert_called_once()
         self.addCleanup(lambda: None)
 
+
+class AgentRingHeartbeatTests(unittest.TestCase):
+    """Issue #440: the ring's storage states reach the Main in the heartbeat."""
+
+    def setUp(self):
+        self.temporary = ring_temporary_directory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.settings = Settings.parse(with_ring(support.configuration(root)),
+                                       code_root=root / "code")
+        self.now = [7200.0]
+
+    def agent(self, status, *, store=None):
+        profiles = {profile.source_id: profile for profile in ring_profiles(self.settings)}
+        self.ring = FakeRing(config=RingConfig("duration", 600), profiles=profiles, status=status)
+        self.session = ClockedSession(self.now)
+        store = store or MediaStore(self.settings, space=Quota(self.settings.media_root),
+                                    stable_device=lambda _expected: True)
+        agent = Agent(self.settings, store, session=self.session,
+                      ring=RingMonitor(self.ring, self.settings),
+                      utc=lambda: self.now[0], monotonic=lambda: self.now[0] - 7000.0)
+        self.addCleanup(agent.close)
+        return agent
+
+    def ticks(self, agent, count=2):
+        for _ in range(count):
+            agent.tick()
+            self.now[0] += 2
+        return self.session.heartbeats
+
+    def test_pressure_and_hard_stop_are_fixed_reasons_from_the_next_heartbeat(self):
+        cases = (
+            ({"state": "STORAGE_PRESSURE", "reason": "ordinary_capacity_exhausted"},
+             "ring_storage_pressure", "degraded"),
+            ({"state": "STORAGE_PRESSURE", "reason": "post_loss_headroom_reduced"},
+             "ring_storage_pressure", "degraded"),
+            ({"state": "STORAGE_HARD_STOP", "reason": "segment_write_refused_at_reserve"},
+             "ring_hard_stop", "failed"),
+            ({"state": "STORAGE_HARD_STOP", "reason": "safety_reserve_unavailable"},
+             "ring_hard_stop", "failed"),
+        )
+        for status, reason, storage in cases:
+            with self.subTest(status=status):
+                first, second = self.ticks(self.agent(status))
+                # The ring advances after the send: the first heartbeat
+                # precedes any ring state.
+                self.assertNotIn(reason, first["node_reasons"])
+                self.assertEqual(first["storage"]["state"], "online")
+                self.assertEqual(second["node_state"], "degraded")
+                self.assertIn(reason, second["node_reasons"])
+                self.assertEqual((second["storage"]["state"], second["storage"]["reason"]),
+                                 (storage, reason))
+                # The free space and reserve stay the media root's; the ring's
+                # detail reason is never sent.
+                self.assertEqual(second["storage"]["safety_reserve_bytes"],
+                                 self.settings.safety_reserve_bytes)
+                self.assertNotIn(status["reason"], json.dumps(second))
+
+    def test_other_ring_states_stay_local(self):
+        for status in ({"state": "healthy", "reason": "protection_ready"},
+                       {"state": "degraded", "reason": "not_configured"},
+                       {"state": "degraded", "reason": "segment_integrity_gap"},
+                       {"state": "degraded", "reason": "clock_uncertain"}):
+            with self.subTest(status=status):
+                agent = self.agent(status)
+                _first, second = self.ticks(agent)
+                self.assertEqual(agent.ring_status["state"], status["state"])
+                self.assertFalse({"ring_storage_pressure", "ring_hard_stop"}
+                                 & set(second["node_reasons"]))
+                self.assertEqual(second["storage"]["state"], "online")
+
+    def test_a_ring_that_needs_reconfiguration_is_a_recording_stop(self):
+        # PR #441 review: the recorders do not record while it lasts.
+        (profile,) = ring_profiles(self.settings)
+        other = type(profile)(SOURCE, 12000, 6000, 5 * SECOND, 100)
+        for status, expected in (
+                (None, ["ring_reconfiguration_required"]),
+                ({"state": "STORAGE_HARD_STOP", "reason": "safety_reserve_unavailable"},
+                 ["ring_hard_stop", "ring_reconfiguration_required"]),
+                ({"state": "STORAGE_PRESSURE", "reason": "ordinary_capacity_exhausted"},
+                 ["ring_storage_pressure", "ring_reconfiguration_required"])):
+            with self.subTest(status=status):
+                self.ring = FakeRing(config=RingConfig("duration", 600), profiles={SOURCE: other},
+                                     status=status)
+                self.session = ClockedSession(self.now)
+                agent = Agent(self.settings, MediaStore(self.settings, space=Quota(self.settings.media_root),
+                                                        stable_device=lambda _expected: True),
+                              session=self.session, ring=RingMonitor(self.ring, self.settings),
+                              utc=lambda: self.now[0], monotonic=lambda: self.now[0] - 7000.0)
+                self.addCleanup(agent.close)
+                _first, second = self.ticks(agent)
+                self.assertEqual([reason for reason in second["node_reasons"]
+                                  if reason.startswith("ring_")], expected)
+                self.assertEqual(second["storage"]["state"], "failed")
+                self.assertEqual(second["node_state"], "degraded")
+
+    def test_a_worse_media_root_state_is_kept(self):
+        store = MediaStore(self.settings, space=Quota(self.settings.media_root),
+                           stable_device=lambda _expected: True)
+        agent = self.agent({"state": "STORAGE_PRESSURE", "reason": "ordinary_capacity_exhausted"},
+                           store=store)
+        agent.tick()
+        self.now[0] += 2
+        with mock.patch.object(store, "check", side_effect=StorageRefused("STORAGE_HARD_STOP")):
+            agent.tick()
+        heartbeat = self.session.heartbeats[-1]
+        self.assertEqual(heartbeat["storage"], {"state": "failed", "reason": "STORAGE_HARD_STOP"})
+        self.assertEqual(heartbeat["node_reasons"][:2], ["storage_unavailable", "ring_storage_pressure"])
+
+    def test_the_agent_without_a_ring_sends_no_ring_reason(self):
+        agent = Agent(self.settings, MediaStore(self.settings, space=Quota(self.settings.media_root),
+                                                stable_device=lambda _expected: True),
+                      session=MockSession())
+        self.addCleanup(agent.close)
+        heartbeat = agent.tick()
+        self.assertFalse({"ring_storage_pressure", "ring_hard_stop"} & set(heartbeat["node_reasons"]))
+
+
+    def test_a_real_ledger_failure_reaches_the_heartbeat_as_a_hard_stop(self):
+        # PR #441 Codex P1: DiskRing._operation sets STORAGE_HARD_STOP and
+        # raises RingRefused; the monitor keeps that state for the heartbeat.
+        store = MediaStore(self.settings, space=Quota(self.settings.media_root),
+                           stable_device=lambda _expected: True)
+        ring = DiskRing(self.settings, store, ledger_maximum_bytes=LEDGER_BYTES,
+                        authority=AllowControls())
+        ring.configure(RingConfig("duration", 600), ring_profiles(self.settings),
+                       now_us=int(self.now[0] * SECOND), clock_trusted=True)
+        self.session = ClockedSession(self.now)
+        agent = Agent(self.settings, store, session=self.session,
+                      ring=RingMonitor(ring, self.settings),
+                      utc=lambda: self.now[0], monotonic=lambda: self.now[0] - 7000.0)
+        self.addCleanup(agent.close)
+        with mock.patch.object(ring.ledger, "check",
+                               side_effect=sqlite3.OperationalError("disk I/O error")):
+            heartbeats = self.ticks(agent)
+        self.assertEqual(ring.state, "STORAGE_HARD_STOP")
+        last = heartbeats[-1]
+        self.assertIn("ring_hard_stop", last["node_reasons"])
+        self.assertEqual(last["storage"]["state"], "failed")
+        self.assertEqual(last["storage"]["reason"], "ring_hard_stop")
+        self.assertEqual(agent.ring_status["state"], "STORAGE_HARD_STOP")
+        self.assertEqual(agent.ring_status["reason"], "ledger_unavailable")
 
 class CliTests(unittest.TestCase):
     def setUp(self):

@@ -103,6 +103,102 @@ class MonitorTests(MonitorFixture, unittest.TestCase):
         self.drain(AT + timedelta(hours=1))
         self.assertEqual(self.kinds(), [STORAGE.value, STORAGE.value])
 
+    def reset_node(self):
+        self.texts()  # wait for in-flight deliveries first
+        self.sink.rows.clear()
+        self.provider.nodes.clear()
+        return uuid4()
+
+    def test_a_ring_recording_stop_is_a_storage_failure_at_once(self):
+        # Issue #440: the ring's hard stop and a ring needing reconfiguration
+        # (the recorders do not record) take the storage failure path at once.
+        for reason in ("ring_hard_stop", "ring_reconfiguration_required"):
+            with self.subTest(reason=reason):
+                node = self.reset_node()
+                self.provider.set(node, "degraded", reason)
+                status = self.drain()
+                self.assertEqual(self.kinds(), [STORAGE.value])
+                self.assertEqual(status.notable_degraded_nodes, 1)
+                self.advance(600)
+                self.drain()
+                self.assertEqual(self.kinds(), [STORAGE.value])
+
+    def test_ring_pressure_waits_five_minutes(self):
+        self.provider.set(self.node, "degraded", "ring_storage_pressure")
+        self.assertEqual(self.drain().notable_degraded_nodes, 1)
+        self.advance(NOTICE_AFTER_SECONDS - 1)
+        self.drain()
+        self.assertEqual(self.kinds(), [])
+        self.advance(1)
+        self.drain()
+        self.assertEqual(self.kinds(), [STORAGE.value])
+        self.advance(3600)
+        self.drain()
+        self.assertEqual(self.kinds(), [STORAGE.value])
+
+    def test_ring_pressure_flapping_near_its_threshold_uses_no_cap(self):
+        # PR #441 review: entering and leaving pressure on every tick is not
+        # notified, so the node's hourly cap stays free for other notices.
+        for _ in range(30):
+            self.provider.set(self.node, "degraded", "ring_storage_pressure")
+            self.drain()
+            self.advance(60)
+            self.provider.set(self.node, "online")
+            self.drain()
+            self.advance(60)
+        self.assertEqual(self.kinds(), [])
+        self.provider.set(self.node, "degraded", "ring_hard_stop")
+        self.drain()
+        self.assertEqual(self.kinds(), [STORAGE.value])
+
+    def test_pressure_reaching_a_recording_stop_before_its_notice_is_one_notice(self):
+        for reason in ("ring_hard_stop", "ring_reconfiguration_required", "storage_unavailable"):
+            with self.subTest(reason=reason):
+                node = self.reset_node()
+                self.provider.set(node, "degraded", "ring_storage_pressure")
+                self.drain()
+                self.advance(60)
+                self.provider.set(node, "degraded", reason)
+                self.drain()
+                self.assertEqual(self.kinds(), [STORAGE.value])
+                self.advance(NOTICE_AFTER_SECONDS)
+                self.provider.set(node, "degraded", "ring_storage_pressure")
+                self.drain()
+                self.assertEqual(self.kinds(), [STORAGE.value])
+
+    def test_pressure_notified_then_a_recording_stop_is_notified_once_more(self):
+        # PR #441 review: a worsening after the pressure notice is not silent,
+        # and a further change in the same episode sends nothing more.
+        self.provider.set(self.node, "degraded", "ring_storage_pressure")
+        self.drain()
+        self.advance(NOTICE_AFTER_SECONDS)
+        self.drain(AT + timedelta(seconds=NOTICE_AFTER_SECONDS))
+        self.assertEqual(self.kinds(), [STORAGE.value])
+        self.advance(60)
+        self.provider.set(self.node, "degraded", "ring_hard_stop")
+        self.drain(AT + timedelta(seconds=NOTICE_AFTER_SECONDS + 60))
+        self.assertEqual(self.kinds(), [STORAGE.value, STORAGE.value])
+        events = list(self.sink.rows.values())
+        self.assertEqual(len({event.event_id for event in events}), 2)
+        for minute, reasons in enumerate((("ring_storage_pressure",),
+                                          ("ring_hard_stop", "ring_reconfiguration_required"),
+                                          ("storage_unavailable",), ("ring_storage_pressure",)), 2):
+            self.advance(NOTICE_AFTER_SECONDS)
+            self.provider.set(self.node, "degraded", *reasons)
+            self.drain(AT + timedelta(minutes=10 * minute))
+        self.assertEqual(self.kinds(), [STORAGE.value, STORAGE.value])
+        self.assertEqual(self.texts(), ["ServerSentinel critical alert: capture_node_storage_failure"] * 2)
+
+    def test_ring_reasons_beside_a_media_root_refusal_are_one_episode(self):
+        self.provider.set(self.node, "degraded", "ring_hard_stop")
+        self.drain()
+        self.provider.set(self.node, "degraded", "storage_unavailable", "ring_hard_stop")
+        self.drain()
+        self.provider.set(self.node, "degraded", "ring_storage_pressure")
+        self.advance(NOTICE_AFTER_SECONDS)
+        self.drain()
+        self.assertEqual(self.kinds(), [STORAGE.value])
+
     def test_renumbered_disk_and_clock_wait_five_minutes(self):
         for kind, reason in ((NUMBERS, "storage_device_numbers_stale"),
                              (CLOCK, "clock_offset"), (CLOCK, "clock_uncertain")):

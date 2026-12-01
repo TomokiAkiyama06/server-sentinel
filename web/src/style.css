@@ -42,6 +42,9 @@ p { margin: .5rem 0 1rem; }
 .health-online { border-color: #22714e; }
 .health-degraded, .health-manual_intervention_required { border-color: #9b6100; }
 .health-offline { border-color: #ad3940; }
+.nodes-screen .source-grid { margin: 1rem 0; }
+.node-reasons { margin: .4rem 0 0; padding-left: 1.2rem; font-size: .9rem; }
+.node-reason-ring { color: #7d2a2f; font-weight: 600; }
 .numeric { font-variant-numeric: tabular-nums; }
 .filters { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .5rem; }
 .filter { border: 1px solid #cad7dc; border-radius: 1rem; background: #fff; color: #344f5b; padding: .4rem 1rem; font-size: .85rem; }

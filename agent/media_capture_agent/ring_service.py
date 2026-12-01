@@ -30,9 +30,14 @@ connects it to the service loop:
 
 The ring keeps its "connected" flag in memory, so a loss that happens while
 the Agent itself is restarting is not detected as a loss (documented in
-``agent/docs/RING_BUFFER.md``). Ring state goes to the local status line only:
-the Main's heartbeat schema is strict, so a ring summary in the heartbeat
-waits for the Main side (PR E).
+``agent/docs/RING_BUFFER.md``). The ring state goes to the local status line.
+Issue #440: ``STORAGE_PRESSURE`` and ``STORAGE_HARD_STOP`` also reach the Main
+as the fixed node reasons ``ring_storage_pressure`` / ``ring_hard_stop`` in the
+next heartbeat (``runtime.RING_NODE_REASONS``), and a ring that needs
+reconfiguration (the recorders then do not record) as
+``ring_reconfiguration_required``; the summary keeps a ring storage state
+beside it (``reconfiguration_required``) instead of hiding it. The detail
+reason and every other ring state stay local.
 """
 from __future__ import annotations
 
@@ -40,6 +45,11 @@ import contextlib
 import threading
 
 from .ring_models import SECOND, RingRefused, SegmentProfile
+
+
+# The ring's own storage states, never replaced by
+# ``ring_reconfiguration_required`` in the summary.
+_RING_STORAGE_STATES = frozenset({"STORAGE_PRESSURE", "STORAGE_HARD_STOP"})
 
 
 def ring_profiles(settings):
@@ -145,11 +155,23 @@ class RingMonitor:
                                                  now_us=now_us, clock_trusted=trusted)
                 status = self.ring.tick(now_us=now_us, clock_trusted=trusted)
             except RingRefused as exc:
-                status = {"state": "degraded", "reason": str(exc)}
+                # A ledger or media refusal leaves the ring itself in a
+                # storage state (``DiskRing._operation``); keep it so the
+                # heartbeat reports the hard stop (PR #441 Codex P1).
+                state = getattr(self.ring, "state", None)
+                if state in _RING_STORAGE_STATES:
+                    status = {"state": state, "reason": getattr(self.ring, "reason", str(exc))}
+                else:
+                    status = {"state": "degraded", "reason": str(exc)}
         summary = {"state": status.get("state", "degraded"),
                    "reason": status.get("reason", "ring_status_unavailable")}
         if summary["reason"] != "not_configured" and self.reconfiguration_required:
-            summary = {"state": "degraded", "reason": "ring_reconfiguration_required"}
+            # The recorders do not record while it lasts (``recorder.py``).
+            # A ring storage state is kept rather than hidden (PR #441
+            # review); the flag reaches the heartbeat either way (#440).
+            if summary["state"] not in _RING_STORAGE_STATES:
+                summary = {"state": "degraded", "reason": "ring_reconfiguration_required"}
+            summary["reconfiguration_required"] = True
         summary["clock_trusted"] = trusted
         self.last_status = summary
         return summary

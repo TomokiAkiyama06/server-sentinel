@@ -80,7 +80,8 @@ class NotificationKind(StrEnum):
     SCENE_CALIBRATION_REQUIRED = "scene_calibration_required"
     # Issue #14 (Owner decision 2026-11-12; `../monitoring/capture_nodes.py`):
     # a capture node's heartbeat reports that it cannot write its ring buffer
-    # (immediate), a renumbered media disk or a clock problem (attention,
+    # or that its ring is in STORAGE_HARD_STOP or needs reconfiguration
+    # (Issue #440; immediate; ring STORAGE_PRESSURE alone after 5 min), a renumbered media disk or a clock problem (attention,
     # after 5 min), and a configured ingest listener that has not been running
     # for 5 min. Value-free: no node, address or reason text.
     CAPTURE_NODE_STORAGE_FAILURE = "capture_node_storage_failure"

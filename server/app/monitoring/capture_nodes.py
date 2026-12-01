@@ -10,7 +10,18 @@ through the same ``NotificationService`` (durable row, optional Slack).
 Notices, by the reason words of a node's latest heartbeat (degraded only):
 
 * ``storage_unavailable`` -> ``capture_node_storage_failure`` at the next
-  tick (the Agent cannot write its ring buffer);
+  tick (the Agent cannot write its ring buffer). Issue #440, on the same
+  kind and one episode while any storage reason lasts: the ring's own
+  ``ring_hard_stop`` (a segment write refused at the safety reserve, or the
+  reserve unavailable) and ``ring_reconfiguration_required`` (the recorders
+  do not record until the Owner reconfigures the ring) also at the next
+  tick; ``ring_storage_pressure`` alone (for example the capacity-mode ring
+  full with nothing reclaimable, or reduced post-loss headroom) only once it
+  lasted ``NOTICE_AFTER_SECONDS``, so a ring near its threshold that enters
+  and leaves pressure does not use the node's hourly cap (PR #441 review).
+  An episode notified for pressure that then reaches an immediate reason is
+  notified once more (a new episode at the immediate level); at most two
+  notices per episode, never a third for a further change;
 * ``storage_device_numbers_stale`` -> ``capture_node_device_numbers_changed``
   once it lasted ``NOTICE_AFTER_SECONDS`` (5 min; Issue #324, the Agent
   counterpart of Main's ``recording_device_numbers_changed``);
@@ -137,6 +148,7 @@ import math
 from typing import Callable
 from uuid import UUID, uuid5
 
+from app.cameras.remote_agent.ingest_wire import KNOWN_NODE_REASONS, OTHER_REASON
 from app.notifications.service import DeliveryResult, NotificationKind, NotificationService
 
 
@@ -166,10 +178,17 @@ HOURLY_LIMIT = 4
 _HOUR = 3600.0
 _NAMESPACE = UUID("7b0c55a4-4f3e-5d4b-9c55-2f1a8e5d0c14")
 _LISTENER = "listener"
+# Issue #440: the Agent's media root refused, its ring in STORAGE_HARD_STOP
+# or needing reconfiguration (recording stopped: notified at the next tick),
+# or its ring in STORAGE_PRESSURE (notified after `NOTICE_AFTER_SECONDS`).
+_STORAGE = NotificationKind.CAPTURE_NODE_STORAGE_FAILURE
+_STORAGE_IMMEDIATE_REASONS = frozenset({"storage_unavailable", "ring_hard_stop",
+                                        "ring_reconfiguration_required"})
+_STORAGE_FAILURE_REASONS = _STORAGE_IMMEDIATE_REASONS | {"ring_storage_pressure"}
 # (kind, delay, matches the reasons of a degraded heartbeat)
 _NODE_NOTICES: tuple[tuple[NotificationKind, float, Callable[[tuple[str, ...]], bool]], ...] = (
     (NotificationKind.CAPTURE_NODE_STORAGE_FAILURE, 0.0,
-     lambda reasons: "storage_unavailable" in reasons),
+     lambda reasons: not _STORAGE_FAILURE_REASONS.isdisjoint(reasons)),
     (NotificationKind.CAPTURE_NODE_DEVICE_NUMBERS_CHANGED, NOTICE_AFTER_SECONDS,
      lambda reasons: "storage_device_numbers_stale" in reasons),
     (NotificationKind.CAPTURE_NODE_CLOCK_DEGRADED, NOTICE_AFTER_SECONDS,
@@ -258,6 +277,9 @@ class _Episode:
     # credential notice: `credential_subject`), and that credential's expiry.
     subject: str | None = None
     not_after: float | None = None
+    # Issue #440: a storage failure episode begun for ring pressure only; an
+    # immediate storage reason raises it once (`_observe_storage`).
+    pressure_only: bool = False
 
     def pause(self) -> None:
         self.observed = False
@@ -505,6 +527,31 @@ class CaptureNodeHealthMonitor:
             current = self._episodes[key] = _Episode(kind, delay, now, now)
         current.seen(now)
 
+    def _observe_storage(self, key, reasons: tuple[str, ...], now: float) -> None:
+        """Issue #440: the storage failure episode of one node (PR #441 review).
+
+        Ring pressure alone waits ``after_seconds`` of observed time; any
+        immediate reason (media root refused, ring hard stop, ring needing
+        reconfiguration) is due at once. A pressure-only episode that reaches
+        an immediate reason becomes due at once if it was not notified yet,
+        and is replaced by a new immediate episode if it was: one more
+        notice, and none after that while any storage reason lasts.
+        """
+        immediate = not _STORAGE_IMMEDIATE_REASONS.isdisjoint(reasons)
+        current = self._episodes.get(key)
+        if current is not None and current.pressure_only and immediate:
+            if current.notified:
+                del self._episodes[key]
+                current = None
+            else:
+                current.delay = 0.0
+                current.pressure_only = False
+        if current is None:
+            current = self._episodes[key] = _Episode(
+                _STORAGE, 0.0 if immediate else self._after, now, now,
+                pressure_only=not immediate)
+        current.seen(now)
+
     def _recovered(self, key, now: float) -> None:
         """End the current episode of ``key``; keep it if it is owed."""
         episode = self._episodes.pop(key, None)
@@ -575,7 +622,9 @@ class CaptureNodeHealthMonitor:
                 # Only the storage failure is immediate; the others wait
                 # `after_seconds` (5 min by the Owner decision).
                 delay = 0.0 if delay == 0 else self._after
-                if matches(reasons):
+                if kind is _STORAGE and matches(reasons):
+                    self._observe_storage(key, reasons, now)
+                elif matches(reasons):
                     self._begin(key, kind, delay, at, now)
                 else:
                     self._recovered(key, now)
@@ -662,3 +711,49 @@ class CaptureNodeHealthMonitor:
             self._credential[key] = _Episode(
                 kind, 0.0, now, now, reached=True,
                 subject=credential_subject(node, not_after), not_after=not_after)
+
+
+# Issue #440: the Owner's capture node view (``GET /api/monitoring/capture-nodes``,
+# ``app.auth.human_surface``). The listener's state word (``main.py``:
+# ``disabled`` without a ``capture_ingest`` section) and, per known node, its
+# §5.8 state and the latest heartbeat's fixed reason words. Value-free like
+# the notices: no node UUID, address, byte count, time or free text.
+CAPTURE_LISTENER_STATES = frozenset({"disabled", "starting", "running", "unavailable", "stopped"})
+CAPTURE_NODE_STATES = ("degraded", "offline", "online")
+CAPTURE_NODE_REASONS = KNOWN_NODE_REASONS | {OTHER_REASON}
+# The registry's own default bound (``CaptureIngestLimits.maximum_nodes``).
+MAXIMUM_OVERVIEW_NODES = 64
+
+
+@dataclass(frozen=True)
+class CaptureNodeOverview:
+    listener: str
+    # (state, reasons) per node, sorted: degraded first, then offline, online.
+    nodes: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def capture_node_overview(listener: object, nodes: object) -> CaptureNodeOverview:
+    """The Owner's value-free view of the listener and its known nodes.
+
+    ``nodes`` is ``CaptureNodeHealthRegistry.nodes()``: ``(node_id, state,
+    reasons)``. The node UUID is dropped here. Anything outside the fixed
+    vocabulary (a state, a reason word, more nodes than the bound) raises
+    ``ValueError``: the route answers the generic denial rather than a
+    partial or guessed view.
+    """
+    if type(listener) is not str or listener not in CAPTURE_LISTENER_STATES:
+        raise ValueError("capture listener state is invalid")
+    items = tuple(nodes)
+    if len(items) > MAXIMUM_OVERVIEW_NODES:
+        raise ValueError("too many capture nodes")
+    view = []
+    for _node, state, reasons in items:
+        reasons = tuple(reasons)
+        if (type(state) is not str or state not in CAPTURE_NODE_STATES
+                or any(type(reason) is not str or reason not in CAPTURE_NODE_REASONS
+                       for reason in reasons)
+                or len(set(reasons)) != len(reasons)):
+            raise ValueError("capture node health is invalid")
+        view.append((state, reasons))
+    view.sort(key=lambda entry: (CAPTURE_NODE_STATES.index(entry[0]), entry[1]))
+    return CaptureNodeOverview(listener, tuple(view))

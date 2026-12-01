@@ -21,7 +21,8 @@
  */
 import { ApiError } from '../api';
 import {
-  calibrationReasons, type AccessCredential, type AccessPrincipal, type CalibrationReason, type CalibrationResult,
+  calibrationReasons, captureListenerStates, captureNodeReasons, captureNodeStates,
+  type CaptureNodeHealth, type CaptureNodesView, type AccessCredential, type AccessPrincipal, type CalibrationReason, type CalibrationResult,
   type CameraHealth, type CameraOfflineCause, type DashboardServices, type IssuedInvitation, type LiveFrame,
   type LiveGrant, type LiveSource, type NotificationCause,
   type Permission, type SceneCalibrationSource, type Session,
@@ -45,6 +46,10 @@ export const SCENE_SOURCES_PATH = '/api/scene/sources';
 export const CAMERA_OFFLINE_NOTICE_PATH = '/api/monitoring/camera-offline';
 /** The Owner's notification destination notice (Issue #301 follow-up). */
 export const NOTIFICATION_NOTICE_PATH = '/api/monitoring/notifications';
+/** The Owner's capture node view (Issue #440). */
+export const CAPTURE_NODES_PATH = '/api/monitoring/capture-nodes';
+/** The server's bound on the nodes it reports (`MAXIMUM_OVERVIEW_NODES`). */
+const MAX_CAPTURE_NODES = 64;
 /** A calibration reads the next good camera frames before it answers (the
  *  server bounds that at 30 s at most), so its request gets a longer bound. */
 export const CALIBRATION_REQUEST_MS = 45000;
@@ -312,6 +317,33 @@ export function parseNotificationNotice(value: unknown): NotificationCause | nul
   const cause = NOTIFICATION_CAUSES.find(item => item === value.cause);
   if (cause === undefined) throw new ApiError('invalid_response');
   return cause;
+}
+
+/** `GET /api/monitoring/capture-nodes` body `{"listener": <word>, "nodes":
+ * [{"state": <word>, "reasons": [<word>, ...]}, ...]}` (Issue #440).
+ *
+ * Fails closed: a listener, state or reason outside the fixed vocabulary, a
+ * repeated reason, or more nodes than the server's bound is never read as a
+ * partial view. Only the documented fields are copied. */
+export function parseCaptureNodes(value: unknown): CaptureNodesView {
+  if (!record(value) || !Array.isArray(value.nodes) || value.nodes.length > MAX_CAPTURE_NODES) {
+    throw new ApiError('invalid_response');
+  }
+  const listener = captureListenerStates.find(item => item === value.listener);
+  if (listener === undefined) throw new ApiError('invalid_response');
+  const nodes: CaptureNodeHealth[] = value.nodes.map((node: unknown) => {
+    if (!record(node) || !Array.isArray(node.reasons)) throw new ApiError('invalid_response');
+    const state = captureNodeStates.find(item => item === node.state);
+    if (state === undefined) throw new ApiError('invalid_response');
+    const reasons = node.reasons.map((reason: unknown) => {
+      const known = captureNodeReasons.find(item => item === reason);
+      if (known === undefined) throw new ApiError('invalid_response');
+      return known;
+    });
+    if (new Set(reasons).size !== reasons.length) throw new ApiError('invalid_response');
+    return { state, reasons };
+  });
+  return { listener, nodes };
 }
 
 /** One calibration's answer: calibrated with its version and time, or a fixed refusal. */
@@ -628,6 +660,15 @@ export function createDashboardServices(origin: string, request: typeof fetch = 
           signal: bound });
         if (response.status !== 200) throw new ApiError('unavailable');
         return parseNotificationNotice(await json(response, bound));
+      });
+    },
+
+    async loadCaptureNodes(signal) {
+      return bounded(signal, async bound => {
+        const response = await send({ method: 'GET', path: CAPTURE_NODES_PATH, accept: 'application/json',
+          signal: bound });
+        if (response.status !== 200) throw new ApiError('unavailable');
+        return parseCaptureNodes(await json(response, bound));
       });
     },
 

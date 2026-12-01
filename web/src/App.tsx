@@ -12,6 +12,7 @@ import { RecordingsView } from './recordings/view';
 import { StorageView } from './setup/storage';
 import { WizardView } from './setup/wizard';
 import { MutationQueue } from './shared/mutations';
+import { NodesScreen } from './views/nodes';
 import { PresenceScreen } from './views/presence';
 import { TimelineScreen } from './views/timeline';
 
@@ -347,6 +348,8 @@ export function App({ services = deniedServices }: { services?: DashboardService
               : selected === 'timeline' && canVisit(session, 'timeline') ? <TimelineScreen services={services} t={t} />
               : selected === 'presence' && access.role === 'owner' ? <PresenceScreen services={services} t={t} />
               : selected === 'access' && access.role === 'owner' ? <AccessScreen services={services} t={t} />
+              : selected === 'nodes' && access.role === 'owner' && services.loadCaptureNodes
+                ? <NodesScreen services={services} t={t} />
                 : selected === 'sources' && access.role === 'owner' && services.loadSceneCalibration ? <>
               {/* Issue #205: the Owner's scene calibration lives with the sources. */}
               {/* The inventory keeps its own loading and failure states (Codex P2). */}
