@@ -37,6 +37,7 @@ No frame bytes are logged; counters and reason words are the only output.
 from __future__ import annotations
 
 from collections import Counter, deque
+import subprocess
 import threading
 import time
 
@@ -61,6 +62,7 @@ STOP_TIMEOUT_SECONDS = 5.0
 # (PR #434 review).
 MAX_PENDING_SEGMENTS = 3
 POLL_SECONDS = 0.05
+CANCEL_POLL_SECONDS = 0.1
 READ_BYTES = 65536
 
 
@@ -85,6 +87,14 @@ class _Output:
                 self.overflow = True
                 continue
             self.data += chunk
+
+
+def _exit_status(process, timeout):
+    """The exit status, or None while the process is still running."""
+    try:
+        return process.wait(timeout)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 class _Encoder:
@@ -143,6 +153,10 @@ class SegmentRecorder:
         # review): retried, and no new encoder starts while one remains.
         self._stuck = []
         self._stuck_lock = threading.Lock()
+        # Set by close() when finishing must stop: the finisher then drops the
+        # segment it holds and nothing is appended to the ring any more, so
+        # the ring can be torn down after close() returns (PR #434 review).
+        self._cancel = threading.Event()
         self._finish_inline = finish_inline
         self._finishing = deque()
         self._finisher = None
@@ -310,8 +324,12 @@ class SegmentRecorder:
         segment = self._segment
         for outcome in outcomes:
             if isinstance(outcome, PacedGap):
-                self._count("frame_gap_slots", outcome.stop - outcome.start)
-                self._fail(segment, "frame_gap")
+                # Slots past the segment's frames (the period is rounded down
+                # to whole microseconds) belong to no segment (PR #434 review).
+                stop = min(outcome.stop, segment.frames)
+                if stop > outcome.start:
+                    self._count("frame_gap_slots", stop - outcome.start)
+                    self._fail(segment, "frame_gap")
                 continue
             if not isinstance(outcome, PacedFrame) or outcome.index >= segment.frames:
                 continue
@@ -373,6 +391,10 @@ class SegmentRecorder:
                 if not self._finishing:
                     return
                 segment = self._finishing.popleft()
+            if self._cancel.is_set():
+                self._count("segment_dropped_shutdown")
+                self._dispose(segment.encoder)
+                continue
             try:
                 self._finish(segment)
             except Exception:  # noqa: BLE001 - a fixed counter, never exception text
@@ -380,18 +402,24 @@ class SegmentRecorder:
 
     def _finish(self, segment):
         encoder = segment.encoder
-        encoder.output.thread.join(FINISH_TIMEOUT_SECONDS)
+        self._wait(lambda remaining: encoder.output.thread.join(remaining)
+                   or not encoder.output.thread.is_alive())
         reason = None
         if encoder.output.thread.is_alive():
             reason = "encoder_stalled"
         elif encoder.output.overflow:
             reason = "segment_bound_exceeded"
         try:
-            if encoder.process.process.wait(FINISH_TIMEOUT_SECONDS) != 0 and reason is None:
+            status = self._wait(lambda remaining: _exit_status(encoder.process.process, remaining))
+            if status is None:
+                reason = reason or "encoder_stalled"
+            elif status != 0 and reason is None:
                 reason = "encoder_failed"
         except Exception:  # noqa: BLE001
             reason = reason or "encoder_stalled"
         self._dispose(encoder)
+        if self._cancel.is_set():
+            reason = "shutdown"
         if reason is not None:
             self._count("segment_dropped_" + reason)
             return
@@ -412,12 +440,16 @@ class SegmentRecorder:
         # trail the mapping by up to the step limit, so wait for it (bounded)
         # rather than report a time that has not come.
         deadline = time.monotonic() + self.step_limit_us / SECOND + 1
-        while int(self.utc() * SECOND) < segment.end_utc_us and time.monotonic() < deadline:
+        while (int(self.utc() * SECOND) < segment.end_utc_us and time.monotonic() < deadline
+               and not self._cancel.is_set()):
             time.sleep(0.05)
         # The clock is read, judged and written under the ring's lock, so
         # another source's append or the heartbeat's tick cannot record a
         # newer time in between (PR #434 review).
         with ring_lock(self.ring):
+            if self._cancel.is_set():
+                self._count("segment_dropped_shutdown")
+                return
             utc, monotonic = self.utc(), self.monotonic()
             anchor_utc, anchor_mono = segment.anchor
             if (abs((int(utc * SECOND) - anchor_utc) - (int(monotonic * SECOND) - anchor_mono))
@@ -435,6 +467,18 @@ class SegmentRecorder:
                 self._count("segment_refused_" + str(exc))
                 return
         self._count("segments_stored")
+
+    def _wait(self, attempt):
+        """Retry ``attempt(remaining)`` in short steps until it returns a
+        result, FINISH_TIMEOUT_SECONDS pass or close() cancels; None if it never did."""
+        deadline = time.monotonic() + FINISH_TIMEOUT_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            result = attempt(max(0.0, min(CANCEL_POLL_SECONDS, remaining)))
+            if result is not None and result is not False:
+                return result
+            if remaining <= 0 or self._cancel.is_set():
+                return None
 
     # -- status and shutdown ------------------------------------------------
 
@@ -456,7 +500,19 @@ class SegmentRecorder:
             self._producer_done = True
             self._wake.notify_all()
         if self._finisher is not None:
+            # The finisher gets one segment's finishing time to store what it
+            # holds; then it is cancelled. The flag is set under the ring's
+            # lock, so an append is either complete or will not happen: after
+            # close() returns nothing touches the ring (PR #434 review).
             self._finisher.join(FINISH_TIMEOUT_SECONDS * 2 + 1)
+        with ring_lock(self.ring):
+            self._cancel.set()
+        if self._finisher is not None:
+            # Every wait in _finish polls the flag; disposing an encoder is
+            # bounded by STOP_TIMEOUT_SECONDS (an unreaped one is kept, not awaited).
+            self._finisher.join(STOP_TIMEOUT_SECONDS + 1)
+            if self._finisher.is_alive():
+                self._count("finisher_not_stopped")
         # Whatever is still queued (no finisher, or one that did not finish in
         # time) is cleaned up, never left with a running encoder.
         with self._wake:

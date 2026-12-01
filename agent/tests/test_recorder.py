@@ -185,6 +185,21 @@ class RecorderTests(RecorderCase):
         self.assertEqual(status["segment_dropped_frame_gap"], 2)
         self.assertGreater(status["frame_gap_slots"], 0)
 
+    def test_gap_slots_past_the_segments_frames_do_not_drop_it(self):
+        # PR #434 review (P2): at 30 fps the period is 33,333 us, so advancing
+        # to a segment's end also decides a slot 30 at 999,990 us that is not
+        # one of its 30 frames. Here the last frame (slot 29 of [1.75, 2.75))
+        # still fills slot 29 of [2.75, 3.75) one second later; that segment's
+        # extra slot 30 is past the hold, which must not drop it.
+        for start in (750_000, 1_750_000):
+            for slot in range(FPS):
+                captured = start + slot * 33_333
+                self.clock.mono = captured / SECOND
+                self.recorder.feed(captured, JPEG)
+        self.settle(5.1)
+        self.assertEqual(self.stored(), [(1001, 1002), (1002, 1003), (1003, 1004)])
+        self.assertEqual(self.recorder.status()["segment_dropped_frame_gap"], 1)
+
     def test_an_encoder_failure_costs_one_segment(self):
         # The failing writes stay inside the segment [1.75, 2.75).
         self.frames(0.0, 1.9)
@@ -361,6 +376,37 @@ class FinishingTests(unittest.TestCase):
             launcher=launcher, step_limit_seconds=0.5, utc=clock.utc,
             monotonic=clock.monotonic, **options)
         return recorder, clock
+
+    def test_close_stops_the_finisher_before_the_ring_is_torn_down(self):
+        # PR #434 review (P2): when finishing outlasts close()'s join, the
+        # finisher must not append after close() returned (the Agent closes
+        # the ring next). Here the wall clock trails the segment's end, so the
+        # finisher waits (up to step limit + 1 s = 1.5 s) longer than close()
+        # waits for it (2 * 0.1 + 1 s).
+        from unittest import mock
+        from media_capture_agent import recorder as module
+        ring, launcher = FakeRing(), FakeLauncher()
+        recorder, clock = self.recorder(ring, launcher, start=False)
+        recorder._finisher = threading.Thread(target=recorder._finish_loop, daemon=True)
+        recorder._finisher.start()
+        index = 0
+        while index / FPS < 1.9:
+            clock.mono = index / FPS
+            recorder.feed(round(clock.mono * SECOND), JPEG)
+            if index == 0:
+                # After the mapping is made: the wall clock trails it by 0.4 s,
+                # within the step limit (no remap, only the finisher's wait).
+                clock.offset -= 0.4
+            index += 1
+        clock.mono = 1.8
+        recorder.poll(round(2.2 * SECOND))  # ends [0.75, 1.75)
+        with mock.patch.object(module, "FINISH_TIMEOUT_SECONDS", 0.1):
+            recorder.close()
+        self.assertFalse(recorder._finisher.is_alive())
+        time.sleep(0.6)  # past the clock wait's own deadline
+        self.assertEqual(ring.appended, [])
+        self.assertEqual(recorder.status()["segment_dropped_shutdown"], 1)
+        self.assertTrue(all(process.stopped for process in launcher.launched))
 
     def test_the_pending_segments_are_bounded(self):
         # PR #434 review (P1): no finisher drains here, so the backlog fills.
