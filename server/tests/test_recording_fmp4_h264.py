@@ -196,6 +196,33 @@ class StructureTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertRefused(replace_box(segment_bytes(), b"dref", lambda _p: payload), code)
 
+    def test_references_must_point_at_the_one_entry(self):
+        def avc1_reference(index):
+            def rewrite(stsd):
+                body = bytearray(stsd)
+                struct.pack_into(">H", body, 8 + 8 + 6, index)  # avc1 data_reference_index
+                return bytes(body)
+            return rewrite
+
+        def trex_field(offset, value):
+            def rewrite(payload):
+                body = bytearray(payload)
+                struct.pack_into(">I", body, 4 + offset, value)
+                return bytes(body)
+            return rewrite
+
+        cases = {
+            "data reference 0": (b"stsd", avc1_reference(0)),
+            "data reference 2": (b"stsd", avc1_reference(2)),
+            "sample description 2": (b"trex", trex_field(4, 2)),
+            "sample description 0": (b"trex", trex_field(4, 0)),
+            "default flags": (b"trex", trex_field(16, 0x01010000)),
+        }
+        for name, (kind, rewrite) in cases.items():
+            with self.subTest(name):
+                self.assertRefused(replace_box(segment_bytes(), kind, rewrite),
+                                   "SEGMENT_CONTAINER_INVALID")
+
     def test_a_truncated_avcc_is_refused_with_the_fixed_error(self):
         def cut_avcc(cut):
             def rewrite(stsd):

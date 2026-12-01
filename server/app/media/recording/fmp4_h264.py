@@ -17,7 +17,8 @@ project's writer (``agent/media_capture_agent/fmp4.py``; Issue #16):
 and refuses anything else with one fixed ``RecordingError`` code: a second
 track or any audio, metadata or unknown box; a track ID other than the
 writer's in ``tkhd``, ``trex`` or ``tfhd``; a data reference other than one
-empty self-contained ``url `` entry; a sample table that is not empty; sample data outside ``mdat`` or not covering it exactly; a first sample
+empty self-contained ``url `` entry, or a sample entry or fragment default
+that points at another data reference or sample description; a sample table that is not empty; sample data outside ``mdat`` or not covering it exactly; a first sample
 that is not an IDR picture; NAL units of other types than slices, IDR slices
 and SEI; an SPS outside the profile allowlist, or whose displayed or coded
 (uncropped, macroblock-rounded) picture is above the configured size, or one that disagrees with the track's declared size; and a duration
@@ -319,10 +320,17 @@ class StructuralH264Fmp4:
         entry = avc1.payload
         if len(entry) < 78 or struct.unpack_from(">HH", entry, 24) != (width, height):
             _refuse("SEGMENT_DIMENSIONS_INCONSISTENT")
+        if entry[:8] != bytes(6) + b"\x00\x01":
+            # data_reference_index 1: the one self-contained 'url ' entry above.
+            _refuse("SEGMENT_CONTAINER_INVALID")
         (avcc,) = _boxes(entry[78:], (b"avcC",))
         sps, pps = self._avcc(avcc.payload)
         (trex,) = _boxes(mvex.payload, (b"trex",))
-        if struct.unpack_from(">I", _full(trex.payload, 0, 0, 20))[0] != TRACK_ID:
+        # The writer's defaults exactly: its track, sample description 1 (the
+        # only one in stsd), and no default duration, size or flags (tfhd and
+        # trun give those).
+        trex_body = _full(trex.payload, 0, 0, 20)
+        if len(trex_body) != 20 or struct.unpack(">IIIII", trex_body) != (TRACK_ID, 1, 0, 0, 0):
             _refuse("SEGMENT_CONTAINER_INVALID")
         return timescale, width, height, sps, pps
 
