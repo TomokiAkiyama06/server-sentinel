@@ -72,6 +72,18 @@ class UnitTests(unittest.TestCase):
     def test_capture_allows_the_video_class_but_no_sound_device(self):
         # PR #412 review: discovery probes every video4linux node (UVC adds a
         # metadata node) and a re-plugged camera gets a new number.
+        unit = self.capture_unit()
+        self.assertIn("DevicePolicy=closed", unit)
+        self.assertIn("DeviceAllow=char-video4linux rw", unit)
+        self.assertIn("SupplementaryGroups=video", unit)
+        self.assertIn("Wants=modprobe@videodev.service", unit)
+        self.assertIn("After=modprobe@videodev.service", unit)
+        self.assertNotIn("audio", unit)
+        self.assertNotIn("snd", unit)
+        self.assertNotIn("char-alsa", unit)
+
+    def capture_unit(self, executable=Path("/opt/example/0.1.0/media-capture-agent"),
+                     account="synthetic", group=123):
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         self.addCleanup(sys.path.remove, str(Path(__file__).resolve().parents[1]))
@@ -83,16 +95,62 @@ class UnitTests(unittest.TestCase):
                             "sources": [{"source_id": str(SOURCES[0]),
                                          "profile": "640x480@15/MJPG"}]}
         parsed = Settings.parse(value, code_root=Path(temporary.name) / "code")
-        unit = render_unit(Path("/opt/example/0.1.0/media-capture-agent"),
-                           Path("/etc/example/config.json"), parsed, "synthetic", 123)
-        self.assertIn("DevicePolicy=closed", unit)
-        self.assertIn("DeviceAllow=char-video4linux rw", unit)
-        self.assertIn("SupplementaryGroups=video", unit)
-        self.assertIn("Wants=modprobe@videodev.service", unit)
-        self.assertIn("After=modprobe@videodev.service", unit)
-        self.assertNotIn("audio", unit)
-        self.assertNotIn("snd", unit)
-        self.assertNotIn("char-alsa", unit)
+        return render_unit(executable, Path("/etc/example/config.json"), parsed, account, group)
+
+    def test_capture_device_rules_coexist_with_the_sandbox_directives(self):
+        # Owner approval 2026-12-01 (PR #439 review): the hardening must not
+        # displace the capture device rules, and the device ACL stays closed.
+        lines = self.capture_unit().splitlines()
+        service = lines[lines.index("[Service]"):lines.index("[Install]")]
+        for directive in ("DevicePolicy=closed", "DeviceAllow=char-video4linux rw",
+                          "SupplementaryGroups=video", "ProtectClock=true",
+                          "ProtectProc=invisible", "ProcSubset=pid",
+                          "SystemCallFilter=~@privileged", "RestrictNamespaces=true"):
+            self.assertEqual(service.count(directive), 1, directive)
+        # ProtectClock= makes systemd add `char-rtc r` to the ACL by itself;
+        # the unit never widens it: one DevicePolicy, only the video class.
+        self.assertEqual([line for line in service if line.startswith("DevicePolicy=")],
+                         ["DevicePolicy=closed"])
+        self.assertEqual([line for line in service if line.startswith("DeviceAllow=")],
+                         ["DeviceAllow=char-video4linux rw"])
+        self.assertFalse(any("rtc" in line for line in lines))
+        self.assertFalse(any(line.startswith("PrivateDevices=") for line in lines))
+
+    def test_systemd_analyze_accepts_the_capture_unit(self):
+        # PR #439 review: the Ubuntu 24.04 CI job (systemd 255, the capture
+        # host's version) sets AGENT_SYSTEMD_VERIFY_REQUIRED=1, so a directive
+        # that systemd does not know fails CI instead of the capture host.
+        import pwd
+        import shutil
+        import subprocess
+        analyze = shutil.which("systemd-analyze")
+        if analyze is None:
+            if os.environ.get("AGENT_SYSTEMD_VERIFY_REQUIRED") == "1":
+                self.fail("AGENT_SYSTEMD_VERIFY_REQUIRED=1 but systemd-analyze is missing")
+            self.skipTest("systemd-analyze is not installed")
+        temporary = tempfile.TemporaryDirectory(prefix="agent-unit-verify-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        executable = root / "media-capture-agent"
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        account = pwd.getpwuid(os.getuid())
+        path = root / "media-capture-agent.service"
+        path.write_text(self.capture_unit(executable, account.pw_name, account.pw_gid))
+        result = subprocess.run([analyze, "verify", str(path)], capture_output=True,
+                                text=True, timeout=60, check=False)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        # Unknown or rejected settings are reported as warnings at the unit's
+        # path with exit status 0; any line about the unit fails the test.
+        self.assertNotIn(str(path), output)
+        security = subprocess.run([analyze, "security", "--offline=true", str(path)],
+                                  capture_output=True, text=True, timeout=60, check=False)
+        acl = [line for line in security.stdout.splitlines() if "DeviceAllow=" in line]
+        self.assertEqual(len(acl), 1, security.stdout + security.stderr)
+        # Only the implicit read-only RTC entry joins the video class.
+        self.assertEqual(sorted(word for word in acl[0].split() if word.startswith("char-")),
+                         ["char-rtc:r", "char-video4linux:rw"], acl[0])
 
 
 class PreviewTapTests(unittest.TestCase):

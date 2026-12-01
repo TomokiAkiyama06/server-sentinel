@@ -121,8 +121,8 @@ re-install procedure (on the production capture host only with Owner
 confirmation); until then `update` refuses the differing unit. Added:
 `SystemCallArchitectures=native`; `SystemCallFilter=@system-service` plus
 `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self`
-(systemd puts them in `@sandbox`, not `@system-service`, and `uvc_sandbox`
-needs them), then `SystemCallFilter=~@privileged`, with
+(in systemd 255, Ubuntu 24.04's version, they belong to `@sandbox`, not
+`@system-service`, and `uvc_sandbox` needs them), then `SystemCallFilter=~@privileged`, with
 `SystemCallErrorNumber=EPERM`; `RestrictNamespaces=`, `RestrictRealtime=`,
 `ProtectKernelLogs=`, `ProtectClock=` (systemd then also allows reading the RTC
 devices in the device ACL; their files remain root-only), `ProtectHostname=`,
@@ -136,6 +136,29 @@ verified that the GStreamer/OpenH264 children make no scheduling or
 resource-limit call)
 and `PrivateUsers=` (it would show root-owned files as `nobody` to the
 ownership checks). Every directive exists in systemd 255 (Ubuntu 24.04).
+
+The installer's `rollback` only swaps release pointers and never touches the
+unit, so it cannot undo this hardening. The re-install also gives up the
+`previous` release: the new installation directory holds only the new release,
+so its `rollback` has nothing to return to. Keep what the re-install moved
+aside (the old unit file and the old installation directory, with its
+`current` and `previous`) unchanged and do not delete it; it is the only way
+back, at least until the hardened service has passed the checks in
+`MANUAL_TEST.md` ("Agent unit sandbox hardening") and the Owner agrees. If the
+hardened service fails (for example a child exits with EPERM and no source
+reaches `video_ready`), as the administrator: stop the service, move the
+hardened unit file and the new installation directory aside (keep them for the
+analysis), move the old unit file and the old installation directory back to
+their original paths, then restart only after the old release's check passed:
+
+```bash
+systemctl daemon-reload \
+  && sudo -u <service account> <installation>/current/media-capture-agent --config <config> --check \
+  && systemctl restart media-capture-agent.service
+```
+
+Record the failure for the Owner; the restored host
+again refuses `update` to a release with this unit until it is re-installed.
 
 Issue #16: with a `ring` section the Owner chooses the ring's mode and value
 locally, the same way (service stopped, as the service account, a typed word on

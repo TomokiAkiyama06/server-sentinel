@@ -3713,6 +3713,20 @@ host. After that re-install, on the capture host:
   children (`ProtectProc=invisible`, `ProcSubset=pid`);
 - [ ] ring segments, the SQLite ledger and a protected incident are written as
   before, and the ingest session, heartbeat and credential renewal reach the Main.
+- [ ] before the re-install, confirm the old unit file and the old installation
+  directory are moved aside (not deleted) and record where; they stay until the
+  checks above passed and the Owner agrees (`rollback` cannot undo the unit, and
+  the new installation has no `previous`).
+- [ ] failure branch: if any check above fails (for example a capture or encoder
+  child exits with EPERM, a seccomp audit line appears, or a source never
+  reaches `video_ready`), stop the service, move the hardened unit and the new
+  installation directory aside (kept for the analysis), move the old ones back,
+  and run `systemctl daemon-reload && sudo -u <service account>
+  <installation>/current/media-capture-agent --config <config> --check &&
+  systemctl restart media-capture-agent.service` (`agent/README.md`); confirm
+  the old unit is active again (`systemctl cat` shows no `SystemCallFilter=`),
+  every source reaches `video_ready` and the Main sees the heartbeat, then
+  report the failing directive and journal lines to the Owner.
 
 ## U. Privacy-safe diagnostic export / support bundle
 
