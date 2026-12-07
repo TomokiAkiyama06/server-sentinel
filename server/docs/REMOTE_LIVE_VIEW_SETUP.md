@@ -714,9 +714,13 @@ Host-side check (Issue #301 item 1, optional; Owner decision 2026-11-16,
 Issue #405): `infra/lxd/` holds a timer and a read-only root oneshot for the
 LXD host that reports a serial-identified camera whose current host node the
 VM's QEMU process no longer holds (`usb_repass_looks_unpassed`, the unit in
-`systemctl --failed`). It never removes or adds a device, sends nothing off
-the host, and its judgement can be wrong, so it is a prompt for the
-verification above, not a replacement for it; the Owner's notification
+`systemctl --failed`). In its default `check` mode it never removes or adds
+a device, it sends nothing off the host, and its judgement can be wrong, so
+it is a prompt for the verification above, not a replacement for it. An
+optional `auto` mode (Owner decision 2026-12-07; enabled only with the
+Owner's confirmation after running in check mode) re-passes one camera per
+run when every guard agrees, including a check inside the guest, and stops
+for good (a latch the Owner clears by hand) after any failure; the Owner's notification
 stays ServerSentinel's `camera_offline` (`infra/lxd/README.md`; install,
 `--check` and removal there). It lives outside ServerSentinel:
 ServerSentinel and `media-capture-agent` get no root, capability or LXD

@@ -1,9 +1,11 @@
-"""Issue #301 / #405: the LXD host's read-only USB camera check (`infra/lxd/usb_repass.py`).
+"""Issue #301 / #405: the LXD host's USB camera check and guarded re-pass (`infra/lxd/usb_repass.py`).
 
-Owner decision 2026-11-16 (Issue #405): the check never removes or adds a
-device; it reports a camera that looks not passed and the re-pass is done by
-hand. Synthetic only: a fake sysfs and /proc tree in a temporary directory,
-an in-memory LXD and, for the REST client, a local unix-socket HTTP server.
+`"mode": "check"` (default; Owner decision 2026-11-16, Issue #405): the check
+never removes or adds a device; it reports a camera that looks not passed.
+`"mode": "auto"` (Owner decision 2026-12-07): one guarded re-pass per run,
+latched after any failure (AutoTests). Synthetic only: a fake sysfs and /proc
+tree in a temporary directory, an in-memory LXD and, for the REST client, a
+local unix-socket HTTP server.
 No real LXD, camera or host is touched. Serials and ids below are invented.
 """
 
@@ -408,6 +410,440 @@ class CheckTests(unittest.TestCase):
         self.assertEqual("usb_repass_config_unreadable\n", output.getvalue())
 
 
+
+
+ROOT_HUB = ("1d6b", "0003", "0000:00:1d.0")
+
+
+class WritableLxd(FakeLxd):
+    """FakeLxd with the auto mode's calls: device updates and the guest check.
+
+    The guest is modelled from the fake host: it lists the cameras whose
+    current node QEMU holds live (plus a root hub), unless a test overrides
+    it with `guest` or makes the check fail with `guest_failure`.
+    """
+
+    def __init__(self, devices, host):
+        super().__init__(devices)
+        self.host = host
+        self.calls = []
+        self.guest = None
+        self.guest_failure = None
+        self.failures = {}
+        self.before_put = None
+        self.on_add = None
+
+    def put_devices(self, name, devices, require):
+        current = json.loads(json.dumps(self.devices))
+        if not require(current):
+            raise repass.NotSent("usb_repass_changed")
+        new = devices(json.loads(json.dumps(current)))
+        kind = "remove" if len(new) < len(current) else "add"
+        self.calls.append((kind, sorted(set(current) ^ set(new))[0]))
+        if self.before_put:
+            self.before_put(kind)
+        failure = self.failures.get(kind)
+        if failure is not None:
+            raise failure
+        self.devices = new
+        if kind == "add" and self.on_add:
+            self.on_add()
+
+    def guest_usb(self, name):
+        self.calls.append(("guest",))
+        if self.guest_failure:
+            raise repass.Failure(self.guest_failure)
+        if self.guest is not None:
+            return set(self.guest)
+        held = repass.held_nodes(PID, str(self.host.proc))
+        return {ROOT_HUB} | {(VENDOR, PRODUCT, serial) for serial, node in self.host.nodes.items()
+                             if node in held}
+
+
+class AutoTests(unittest.TestCase):
+    """Owner decision 2026-12-07: the guarded automatic re-pass (`"mode": "auto"`)."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.host = Host(self.base)
+        self.state = self.base / "state"
+        self.state.mkdir(mode=0o700)
+        os.chmod(self.state, 0o700)
+        self.config = self.base / "config.json"
+        self.write_config()
+        self.cam1 = camera(SERIAL_1, required="false")
+        self.lxd = WritableLxd({"cam1": self.cam1, "cam2": camera(SERIAL_2),
+                                "eth0": {"type": "nic"}}, self.host)
+        self.lxd.on_add = lambda: self.host.hold(SERIAL_1)
+        self.clock = [1_000_000.0]
+        self.wall = [1_800_000_000.0]
+        self.sleeps = []
+        # cam2 passed and held; cam1 re-enumerated: QEMU holds its deleted
+        # old node only (the Issue #405 comment of 2026-11-17).
+        self.host.plug(SERIAL_2, 9, 4)
+        self.host.hold(SERIAL_2)
+        self.host.plug(SERIAL_1, 1, 15)
+        self.host.link("/dev/bus/usb/001/003 (deleted)")
+
+    def write_config(self, mode="auto", devices=("cam1", "cam2")):
+        self.config.write_text(json.dumps({"instance": "vm", "devices": list(devices), "mode": mode}))
+        os.chmod(self.config, 0o600)
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.clock[0] += seconds
+        self.wall[0] += seconds
+
+    def advance(self, seconds=300):
+        self.clock[0] += seconds
+        self.wall[0] += seconds
+
+    def run_once(self, check=False):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = repass.run(str(self.config), str(self.state), check=check, lxd_factory=self.lxd,
+                              sleep=self.sleep, now=lambda: self.wall[0],
+                              monotonic=lambda: self.clock[0], sysfs=str(self.host.sysfs),
+                              proc=str(self.host.proc), config_owner=os.getuid())
+        return code, output.getvalue().splitlines()
+
+    def writes(self):
+        return [call for call in self.lxd.calls if call[0] != "guest"]
+
+    def latch(self):
+        path = self.state / "latch.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def auto_state(self):
+        return json.loads((self.state / "auto.json").read_text())
+
+    def backups(self):
+        return sorted(self.state.glob("devices-*.json"))
+
+    def two_runs(self):
+        """The first sighting and, 5 minutes later, the run that may act."""
+        first = self.run_once()
+        self.advance()
+        return first, self.run_once()
+
+    def test_two_consecutive_sightings_and_every_guard_lead_to_one_verified_re_pass(self):
+        (code, lines), second = self.two_runs()
+        self.assertEqual((1, ["usb_repass_looks_unpassed device=cam1", "usb_repass_held device=cam2",
+                              "usb_repass_qemu_usb_fds live=1 deleted=1",
+                              "usb_repass_auto_waiting device=cam1", ATTENTION]), (code, lines))
+        self.assertEqual((0, ["usb_repass_looks_unpassed device=cam1", "usb_repass_held device=cam2",
+                              "usb_repass_qemu_usb_fds live=1 deleted=1",
+                              "usb_repass_auto_removing device=cam1",
+                              "usb_repass_auto_adding device=cam1",
+                              "usb_repass_repassed device=cam1"]), second)
+        # The guard's guest check, then remove and add, then the verification
+        # in the guest.
+        self.assertEqual([("guest",), ("remove", "cam1"), ("add", "cam1"), ("guest",)], self.lxd.calls)
+        # Re-added with every key it had (README "Manual re-pass").
+        self.assertEqual(self.cam1, self.lxd.devices["cam1"])
+        self.assertIsNone(self.latch())
+        [backup] = self.backups()
+        self.assertEqual(0o600, backup.stat().st_mode & 0o777)
+        saved = json.loads(backup.read_text())
+        self.assertEqual("vm", saved["instance"])
+        self.assertEqual(self.cam1, saved["devices"]["cam1"])
+        self.assertEqual({"cam1", "cam2", "eth0"}, set(saved["devices"]))
+        state = self.auto_state()
+        self.assertEqual(["cam1"], [entry[0] for entry in state["history"]])
+        self.assertEqual({}, state["observed"])
+        self.assertEqual(0o600, (self.state / "auto.json").stat().st_mode & 0o777)
+        # The next run finds both held.
+        self.advance()
+        self.assertEqual((0, ["usb_repass_held device=cam1", "usb_repass_held device=cam2"]),
+                         self.run_once())
+
+    def test_the_backup_and_the_latch_exist_before_the_remove_is_sent(self):
+        seen = []
+
+        def before_put(kind):
+            if kind == "remove":
+                seen.append((len(self.backups()), (self.latch() or {}).get("reason"),
+                             len(self.auto_state()["history"])))
+        self.lxd.before_put = before_put
+        self.two_runs()
+        self.assertEqual([(1, "in_progress", 1)], seen)
+
+    def test_check_mode_and_the_check_flag_never_act_or_write(self):
+        self.write_config(mode="check")
+        for _ in range(3):
+            self.assertEqual(1, self.run_once()[0])
+            self.advance()
+        self.write_config(mode="auto")
+        for _ in range(3):
+            self.assertEqual(0, self.run_once(check=True)[0])
+            self.advance()
+        self.assertEqual([], self.lxd.calls)
+        self.assertEqual([], os.listdir(self.state))
+
+    def test_sightings_that_are_not_consecutive_start_again(self):
+        cases = {
+            "too_far_apart": lambda: self.advance(repass.CONSECUTIVE_MAX_SECONDS + 1),
+            # A run's own settle and second sample advance the clock too.
+            "too_close": lambda: self.advance(repass.CONSECUTIVE_MIN_SECONDS - 1
+                                              - repass.SETTLE_SECONDS - repass.STABLE_GAP_SECONDS),
+            "other_qemu": lambda: self.lxd.__setattr__("pid", PID + 1),
+            "other_node": lambda: self.host.plug(SERIAL_1, 1, 16, entry="1-15"),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "other_qemu":
+                    other = self.host.proc / str(PID + 1)
+                    shutil.copytree(self.host.proc / str(PID), other, symlinks=True)
+                self.run_once()
+                if case not in ("too_far_apart", "too_close"):
+                    self.advance()
+                change()
+                code, lines = self.run_once()
+                self.assertEqual(1, code)
+                self.assertIn("usb_repass_auto_waiting device=cam1", lines)
+                self.assertEqual([], self.lxd.calls)
+
+    def test_a_run_that_judges_nothing_in_between_breaks_the_sightings(self):
+        self.run_once()
+        self.advance(100)
+        self.host.set_age(repass.MIN_QEMU_AGE_SECONDS - 1)
+        self.assertEqual((0, ["usb_repass_instance_starting"]), self.run_once())
+        self.host.set_age(3600)
+        self.advance(100)
+        self.assertIn("usb_repass_auto_waiting device=cam1", self.run_once()[1])
+        self.assertEqual([], self.lxd.calls)
+        # A held sighting in between, too.
+        self.advance(100)
+        self.host.hold(SERIAL_1)
+        self.run_once()
+        self.assertEqual({}, self.auto_state()["observed"])
+
+    def test_a_guest_that_has_the_camera_or_cannot_answer_stops_everything(self):
+        # Issue #405: the host-side signal reported healthy cameras.
+        self.lxd.guest = {ROOT_HUB, (VENDOR, PRODUCT, SERIAL_1)}
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_auto_skipped reason=guest_has_camera device=cam1", lines)
+        self.lxd.guest = None
+        self.lxd.guest_failure = "usb_repass_guest_exec_refused"
+        self.advance()
+        code, lines = self.run_once()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_guest_exec_refused", lines)
+        self.assertIn("usb_repass_auto_skipped reason=guest_unreadable device=cam1", lines)
+        self.assertEqual([], self.writes())
+        self.assertIsNone(self.latch())
+        self.assertEqual([], self.backups())
+        self.assertEqual([], self.auto_state()["history"])
+
+    def test_no_fd_on_a_deleted_node_does_nothing(self):
+        for entry in os.listdir(self.host.proc / str(PID) / "fd"):
+            if os.readlink(self.host.proc / str(PID) / "fd" / entry).endswith("(deleted)"):
+                os.unlink(self.host.proc / str(PID) / "fd" / entry)
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_auto_skipped reason=no_deleted_fd device=cam1", lines)
+        self.assertEqual([], self.lxd.calls)
+
+    def test_a_host_change_after_the_guest_check_does_nothing(self):
+        original = self.lxd.guest_usb
+
+        def guest_then_renumber(name):
+            found = original(name)
+            self.host.plug(SERIAL_1, 1, 17, entry="1-15")
+            return found
+        self.lxd.guest_usb = guest_then_renumber
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_auto_skipped reason=host_changed device=cam1", lines)
+        self.assertEqual([], self.writes())
+
+    def test_a_failed_add_latches_and_nothing_is_ever_retried(self):
+        # Issue #405: QEMU refused the add (`/dev/fdset`); retries did not help.
+        self.lxd.failures["add"] = repass.Failure("usb_repass_operation_failed")
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)
+        self.assertEqual(["usb_repass_auto_removing device=cam1", "usb_repass_auto_adding device=cam1",
+                          "usb_repass_operation_failed step=add device=cam1",
+                          "usb_repass_auto_latch reason=add_failed device=cam1",
+                          repass.LATCHED, ATTENTION], lines[3:])
+        self.assertEqual("add_failed", self.latch()["reason"])
+        self.assertNotIn("cam1", self.lxd.devices)
+        calls = list(self.lxd.calls)
+        for _ in range(4):
+            self.advance()
+            code, lines = self.run_once()
+            self.assertEqual(1, code)
+            self.assertEqual(repass.LATCHED, lines[0])
+            self.assertEqual(ATTENTION, lines[-1])
+        self.assertEqual(calls, self.lxd.calls)
+        # The latch is shown in check mode and under --check too.
+        self.assertEqual(0, self.run_once(check=True)[0])
+        self.write_config(mode="check")
+        self.assertEqual(repass.LATCHED, self.run_once()[1][0])
+
+    def test_a_failed_or_unknown_remove_latches(self):
+        self.lxd.failures["remove"] = repass.Failure("usb_repass_lxd_unreachable")
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_auto_latch reason=remove_failed device=cam1", lines)
+        self.assertEqual("remove_failed", self.latch()["reason"])
+        self.assertEqual([("guest",), ("remove", "cam1")], self.lxd.calls)
+
+    def test_a_remove_refused_before_it_was_sent_changes_nothing_and_does_not_latch(self):
+        self.lxd.failures["remove"] = repass.NotSent("usb_repass_etag_missing")
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_auto_skipped reason=remove_not_sent device=cam1", lines)
+        self.assertIsNone(self.latch())
+        self.assertEqual(self.cam1, self.lxd.devices["cam1"])
+
+    def test_an_add_that_is_not_verified_latches(self):
+        # QEMU does not open the new node.
+        self.lxd.on_add = None
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_auto_latch reason=verify_failed device=cam1", lines)
+        self.assertLessEqual(sum(s for s in self.sleeps if s == repass.VERIFY_GAP_SECONDS),
+                             repass.VERIFY_SECONDS + repass.VERIFY_GAP_SECONDS)
+        # QEMU holds it but the guest does not list it.
+        self.setUp()
+        self.lxd.guest = {ROOT_HUB}
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_auto_latch reason=verify_failed device=cam1", lines)
+        self.assertEqual(1 + repass.VERIFY_GUEST_ATTEMPTS,
+                         self.lxd.calls.count(("guest",)))
+
+    def test_a_run_that_dies_after_the_remove_leaves_the_latch(self):
+        self.lxd.failures["add"] = KeyboardInterrupt()
+        self.run_once()
+        self.advance()
+        with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+            self.run_once()
+        self.assertEqual("in_progress", self.latch()["reason"])
+        self.lxd.failures = {}
+        self.advance()
+        code, lines = self.run_once()
+        self.assertEqual((1, repass.LATCHED), (code, lines[0]))
+        self.assertEqual([("guest",), ("remove", "cam1"), ("add", "cam1")], self.lxd.calls)
+
+    def test_a_second_re_pass_of_one_camera_within_an_hour_latches(self):
+        self.two_runs()
+        self.assertIsNone(self.latch())
+        # cam1 re-enumerates again.
+        self.host.plug(SERIAL_1, 1, 20, entry="1-15")
+        self.advance()
+        self.run_once()
+        self.advance()
+        code, lines = self.run_once()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_auto_latch reason=rate_cap device=cam1", lines)
+        self.assertEqual(1, self.lxd.calls.count(("remove", "cam1")))
+
+    def test_more_than_six_re_passes_a_day_latches(self):
+        moment = self.wall[0] + repass.CONSECUTIVE_MIN_SECONDS
+        history = [["cam2", moment - 7200 - 600 * i] for i in range(repass.MAX_PER_DAY)]
+        # A stamp older than a day no longer counts.
+        history.append(["cam1", moment - repass.DAY_SECONDS - 3600])
+        (self.state / "auto.json").write_text(json.dumps({"observed": {}, "history": history}))
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_auto_latch reason=rate_cap device=cam1", lines)
+        self.assertEqual([("guest",)], self.lxd.calls)
+        self.assertEqual(repass.MAX_PER_DAY, len(self.auto_state()["history"]))
+
+    def test_a_clock_stepped_back_counts_against_the_cap(self):
+        future = self.wall[0] + 3 * 3600
+        (self.state / "auto.json").write_text(json.dumps({"observed": {}, "history": [["cam1", future]]}))
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_auto_latch reason=rate_cap device=cam1", lines)
+
+    def test_at_most_one_camera_per_run(self):
+        # Both re-enumerated; QEMU holds neither.
+        self.lxd.on_add = lambda: (self.host.hold(SERIAL_1), self.host.hold(SERIAL_2))
+        for entry in os.listdir(self.host.proc / str(PID) / "fd"):
+            os.unlink(self.host.proc / str(PID) / "fd" / entry)
+        self.host.link("/dev/bus/usb/001/003 (deleted)")
+        self.host.link("/dev/bus/usb/009/002 (deleted)")
+        self.host.plug(SERIAL_2, 9, 5, entry="9-4")
+        self.lxd.on_add = lambda: self.host.hold(SERIAL_1)
+        first, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_auto_waiting device=cam2", first[1])
+        self.assertEqual(1, code)  # cam2 still needs a re-pass
+        self.assertIn("usb_repass_repassed device=cam1", lines)
+        self.assertEqual([("remove", "cam1"), ("add", "cam1")], self.writes())
+        # cam2's sighting was kept: the next run re-passes it.
+        self.lxd.on_add = lambda: self.host.hold(SERIAL_2)
+        self.advance()
+        code, lines = self.run_once()
+        self.assertEqual(0, code)
+        self.assertIn("usb_repass_repassed device=cam2", lines)
+        self.assertEqual(2, len(self.backups()))
+
+    def test_an_unreadable_auto_state_is_kept_and_nothing_is_acted_on(self):
+        for content in (b"{not json", b'{"observed": [], "history": []}',
+                        b'{"observed": {}, "history": [["cam1"]]}'):
+            with self.subTest(content=content):
+                (self.state / "auto.json").write_bytes(content)
+                _, (code, lines) = self.two_runs()
+                self.assertEqual(1, code)
+                self.assertIn("usb_repass_auto_state_unreadable", lines)
+                self.assertEqual(content, (self.state / "auto.json").read_bytes())
+                self.assertEqual([], self.lxd.calls)
+
+    def test_an_unsafe_state_directory_is_refused(self):
+        os.chmod(self.state, 0o755)
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_state_dir_unsafe", lines)
+        self.assertEqual([], self.lxd.calls)
+        self.assertEqual([], os.listdir(self.state))
+
+    def test_a_concurrent_run_does_nothing(self):
+        fd = os.open(self.state / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_busy", lines)
+        self.assertEqual([], self.lxd.calls)
+
+    def test_logs_hold_no_identifier(self):
+        self.lxd.failures["add"] = repass.Failure("usb_repass_operation_failed")
+        first, second = self.two_runs()
+        self.advance()
+        third = self.run_once()
+        text = "\n".join(first[1] + second[1] + third[1])
+        for value in (SERIAL_1, SERIAL_2, VENDOR, PRODUCT, "/dev/bus", "001", "015"):
+            self.assertNotIn(value, text)
+
+
+class GuestOutputTests(unittest.TestCase):
+    def test_the_guest_script_output_is_parsed_strictly(self):
+        good = f"dev\t1d6b\t0003\t0000:00:1d.0\ndev\t{VENDOR}\t{PRODUCT.upper()}\t{SERIAL_1}\nend\n"
+        self.assertEqual({ROOT_HUB, (VENDOR, PRODUCT, SERIAL_1)}, repass.parse_guest(good.encode()))
+        self.assertEqual({("1d6b", "0002", "")}, repass.parse_guest(b"dev\t1d6b\t0002\t\nend\n"))
+        for bad in (b"", b"end\n", b"dev\t1d6b\t0003\tx\n", b"dev\t1d6b\t0003\nend\n",
+                    b"dev\tzz\t0003\tx\nend\n", b"usb\t1d6b\t0003\tx\nend\n", b"\xff\nend\n"):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(repass.Failure, "usb_repass_guest_output_invalid"):
+                    repass.parse_guest(bad)
+
+    def test_the_guest_script_reads_sysfs_as_the_host_does(self):
+        # The fixed script, run by /bin/sh against a synthetic sysfs.
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        host = Host(base)
+        host.plug(SERIAL_1, 1, 15)
+        host.plug("SYNTH 0002", 2, 3)
+        (host.sysfs / "1-15:1.0").mkdir()  # an interface: no idVendor
+        script = repass.GUEST_SCRIPT.replace("/sys/bus/usb/devices", str(host.sysfs))
+        import subprocess
+        output = subprocess.run(["/bin/sh", "-c", script], capture_output=True, check=True,
+                                env={}).stdout
+        self.assertEqual(set(repass.host_nodes(str(host.sysfs))), repass.parse_guest(output))
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -415,13 +851,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def address_string(self):
         return "local"
 
-    def _reply(self, status, body):
-        data = json.dumps(body).encode()
+    def _reply(self, status, body, raw=False):
+        data = body if raw else json.dumps(body).encode()
         self.send_response(status)
-        self.send_header("ETag", "etag-1")
+        self.send_header("ETag", self.server.etag)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(length)) if length else None
 
     def do_GET(self):
         server = self.server
@@ -430,14 +870,55 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._reply(200, server.instance_body or {"type": "sync", "metadata": server.instance})
         elif self.path == "/1.0/instances/vm/state":
             self._reply(200, {"type": "sync", "metadata": {"pid": PID, "status": "Running"}})
+        elif self.path.startswith("/1.0/operations/") and "/wait?timeout=" in self.path:
+            operation = server.operations.get(self.path.split("/")[3])
+            if operation is None:
+                self._reply(404, {"error": "not found"})
+            else:
+                self._reply(200, {"type": "sync", "metadata": operation})
+        elif self.path in server.logs:
+            self._reply(200, server.logs[self.path], raw=True)
         else:
             self._reply(404, {"error": "not found"})
 
-    def _write(self):
-        self.server.seen.append((self.command, self.path))
-        self._reply(500, {"error": "the check must never write"})
+    def _operation(self, metadata):
+        server = self.server
+        uuid = f"00000000-0000-0000-0000-{len(server.operations):012d}"
+        server.operations[uuid] = {"id": uuid, "status": server.operation_status,
+                                   "metadata": metadata}
+        self._reply(202, {"type": "async", "operation": f"/1.0/operations/{uuid}"})
 
-    do_PUT = do_POST = do_DELETE = do_PATCH = _write
+    def do_PUT(self):
+        server = self.server
+        body = self._body()
+        server.seen.append(("PUT", self.path, self.headers.get("If-Match"), body))
+        if self.path != "/1.0/instances/vm" or self.headers.get("If-Match") != server.etag:
+            self._reply(412, {"error": "precondition failed"})
+            return
+        server.instance = {**server.instance, **body}
+        server.etag = f"etag-{len(server.seen)}"
+        self._operation(None)
+
+    def do_POST(self):
+        server = self.server
+        body = self._body()
+        server.seen.append(("POST", self.path, None, body))
+        if self.path != "/1.0/instances/vm/exec":
+            self._reply(404, {"error": "not found"})
+            return
+        output = {"1": "/1.0/instances/vm/logs/exec-output/exec_1.stdout",
+                  "2": "/1.0/instances/vm/logs/exec-output/exec_1.stderr"}
+        server.logs = {output["1"]: server.guest_output, output["2"]: b""}
+        self._operation({"return": server.exec_return, "output": output})
+
+    def do_DELETE(self):
+        self.server.seen.append(("DELETE", self.path))
+        if self.server.logs.pop(self.path, None) is None:
+            self._reply(404, {"error": "not found"})
+        else:
+            self._reply(200, {"type": "sync", "metadata": {}})
+
+    do_PATCH = do_DELETE
 
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -451,10 +932,18 @@ class LxdClientTests(unittest.TestCase):
         self.path = os.path.join(directory, "unix.socket")
         self.server = _Server(self.path, _Handler)
         self.server.seen = []
+        self.server.etag = "etag-1"
         self.server.instance_body = None
         self.server.instance = {"architecture": "x86_64", "config": {}, "devices":
-                                {"cam1": camera(SERIAL_1), "root": {"type": "disk"}},
-                                "status": "Running", "name": "vm"}
+                                {"cam1": camera(SERIAL_1, required="false"), "root": {"type": "disk"}},
+                                "status": "Running", "name": "vm", "profiles": ["default"],
+                                "ephemeral": False, "stateful": False, "description": "",
+                                "expanded_devices": {"x": {}}}
+        self.server.operations = {}
+        self.server.operation_status = "Success"
+        self.server.logs = {}
+        self.server.guest_output = f"dev\t1d6b\t0003\tx\ndev\t{VENDOR}\t{PRODUCT}\t{SERIAL_1}\nend\n".encode()
+        self.server.exec_return = 0
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -478,10 +967,83 @@ class LxdClientTests(unittest.TestCase):
                               proc=str(host.proc), config_owner=os.getuid())
         self.assertEqual(1, code)
         self.assertIn("usb_repass_looks_unpassed device=cam1", output.getvalue())
-        self.assertIn("usb_repass_pending_device_present device=cam1", output.getvalue())
-        self.assertEqual({"GET"}, {method for method, _ in self.server.seen})
+        self.assertIn("usb_repass_pending_device_differs device=cam1", output.getvalue())
+        self.assertEqual({"GET"}, {seen[0] for seen in self.server.seen})
         self.assertEqual({"/1.0/instances/vm", "/1.0/instances/vm/state"},
-                         {path for _, path in self.server.seen})
+                         {seen[1] for seen in self.server.seen})
+
+    def test_device_updates_are_puts_with_the_etag_of_a_fresh_get(self):
+        client = repass.Lxd(self.path)
+        config = camera(SERIAL_1, required="false")
+        client.put_devices("vm", lambda d: {k: v for k, v in d.items() if k != "cam1"},
+                           require=lambda d: d.get("cam1") == config)
+        method, path, etag, body = self.server.seen[1]
+        self.assertEqual(("PUT", "/1.0/instances/vm", "etag-1"), (method, path, etag))
+        # The writable fields only, as `lxc config device remove` sends them.
+        self.assertEqual(set(repass.PUT_KEYS), set(body))
+        self.assertEqual({"root"}, set(body["devices"]))
+        self.assertTrue(self.server.seen[2][1].startswith("/1.0/operations/"))
+        client.put_devices("vm", lambda d: {**d, "cam1": config}, require=lambda d: "cam1" not in d)
+        self.assertEqual(config, self.server.instance["devices"]["cam1"])
+        # Refused before anything is sent: the device changed, or no ETag.
+        sent = len(self.server.seen)
+        with self.assertRaisesRegex(repass.NotSent, "usb_repass_changed"):
+            client.put_devices("vm", dict, require=lambda d: False)
+        self.server.etag = ""
+        with self.assertRaisesRegex(repass.NotSent, "usb_repass_etag_missing"):
+            client.put_devices("vm", dict, require=lambda d: True)
+        self.assertEqual({"GET"}, {seen[0] for seen in self.server.seen[sent:]})
+
+    def test_a_failed_or_refused_update_is_a_plain_failure(self):
+        client = repass.Lxd(self.path)
+        self.server.operation_status = "Failure"
+        with self.assertRaises(repass.Failure) as raised:
+            client.put_devices("vm", dict, require=lambda d: True)
+        self.assertNotIsInstance(raised.exception, repass.NotSent)
+        self.assertEqual("usb_repass_operation_failed", raised.exception.args[0])
+
+    def test_an_unfinished_operation_counts_as_failed(self):
+        clock = [0.0]
+
+        def monotonic():
+            clock[0] += 25
+            return clock[0]
+        client = repass.Lxd(self.path, monotonic=monotonic)
+        self.server.operation_status = "Running"
+        with self.assertRaisesRegex(repass.Failure, "usb_repass_operation_failed"):
+            client.put_devices("vm", dict, require=lambda d: True)
+
+    def test_the_guest_check_execs_the_fixed_script_and_deletes_its_output(self):
+        client = repass.Lxd(self.path)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            found = client.guest_usb("vm")
+        self.assertEqual({("1d6b", "0003", "x"), (VENDOR, PRODUCT, SERIAL_1)}, found)
+        method, path, _, body = self.server.seen[0]
+        self.assertEqual(("POST", "/1.0/instances/vm/exec"), (method, path))
+        self.assertEqual(["/bin/sh", "-c", repass.GUEST_SCRIPT], body["command"])
+        self.assertIs(True, body["record-output"])
+        self.assertIs(False, body["interactive"])
+        self.assertIs(False, body["wait-for-websocket"])
+        # No value is put into the command.
+        self.assertNotIn(SERIAL_1, json.dumps(body))
+        self.assertEqual({}, self.server.logs)
+        self.assertEqual(2, sum(1 for seen in self.server.seen if seen[0] == "DELETE"))
+        self.assertEqual("", output.getvalue())
+
+    def test_a_failed_guest_check_is_a_failure_and_still_deletes_the_output(self):
+        client = repass.Lxd(self.path)
+        for setting, value, word in (("exec_return", 127, "usb_repass_guest_exec_failed"),
+                                     ("guest_output", b"dev\t1d6b\n", "usb_repass_guest_output_invalid"),
+                                     ("operation_status", "Failure", "usb_repass_operation_failed")):
+            with self.subTest(setting=setting):
+                setattr(self.server, setting, value)
+                with self.assertRaisesRegex(repass.Failure, word):
+                    client.guest_usb("vm")
+                if setting != "operation_status":
+                    self.assertEqual({}, self.server.logs)
+                setattr(self.server, setting, {"exec_return": 0, "operation_status": "Success",
+                                               "guest_output": b"end\n"}[setting])
 
     def test_unreadable_answers_raise_fixed_words(self):
         client = repass.Lxd(self.path)
@@ -498,19 +1060,35 @@ class LxdClientTests(unittest.TestCase):
 
 
 class PackagingTests(unittest.TestCase):
-    def test_the_script_has_no_write_path(self):
-        # Owner decision 2026-11-16 (Issue #405): no remove, add or restore.
-        source = (ROOT / "infra/lxd/usb_repass.py").read_text()
-        for word in ('"PUT"', '"POST"', '"DELETE"', '"PATCH"', "put_devices", "remove_device",
-                     "add_device", "If-Match", "os.replace", "O_WRONLY", "O_CREAT", "makedirs",
-                     "fcntl"):
-            with self.subTest(word=word):
-                self.assertNotIn(word, source)
-        self.assertFalse(hasattr(repass.Lxd, "request"))
-        self.assertEqual(1, source.count('connection.request("GET", url)'))
-        self.assertEqual(1, source.count("connection.request("))
+    def _functions_using(self, predicate):
+        import ast
+        tree = ast.parse((ROOT / "infra/lxd/usb_repass.py").read_text())
+        found = set()
+        for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+            for inner in ast.walk(function):
+                if predicate(inner):
+                    found.add(function.name)
+        return found
 
-    def test_units_have_no_udev_trigger_and_nothing_writable(self):
+    def test_write_requests_and_writes_live_only_on_the_auto_path(self):
+        import ast
+        # LXD writes: only the device update and the guest check.
+        writes = self._functions_using(lambda n: isinstance(n, ast.Constant)
+                                       and n.value in ("PUT", "POST", "DELETE", "PATCH"))
+        self.assertEqual({"put_devices", "guest_usb"}, writes)
+        # Their callers: the auto mode only.
+        updates = self._functions_using(lambda n: isinstance(n, ast.Attribute)
+                                        and n.attr in ("put_devices", "guest_usb"))
+        self.assertEqual({"repass", "auto_step", "verify"}, updates)
+        files = self._functions_using(lambda n: isinstance(n, ast.Name) and n.id == "write_private")
+        self.assertEqual({"latch", "repass", "save"}, files)
+        unlinks = self._functions_using(lambda n: isinstance(n, ast.Attribute) and n.attr == "unlink")
+        self.assertEqual({"repass"}, unlinks)
+        source = (ROOT / "infra/lxd/usb_repass.py").read_text()
+        self.assertEqual(1, source.count("connection.request("))
+        self.assertNotIn("SYSTEMD_WANTS", source)
+
+    def test_units_have_no_udev_trigger_and_only_the_state_directory_writable(self):
         directory = ROOT / "infra/lxd"
         self.assertEqual([], sorted(p.name for p in directory.glob("*.rules*")))
         service = (directory / "server-sentinel-usb-repass.service").read_text()
@@ -518,26 +1096,48 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("/usr/bin/python3 -I -S /usr/local/lib/server-sentinel-usb-repass/usb_repass.py", service)
         for line in ("RestrictAddressFamilies=AF_UNIX", "PrivateNetwork=yes", "ProtectSystem=strict",
                      "CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH", "NoNewPrivileges=yes",
-                     "Type=oneshot", f"TimeoutStartSec={repass.UNIT_TIMEOUT_SECONDS}"):
+                     "Type=oneshot", f"TimeoutStartSec={repass.UNIT_TIMEOUT_SECONDS}",
+                     "StateDirectory=server-sentinel-usb-repass", "StateDirectoryMode=0700",
+                     "UMask=0077", "ProtectHome=yes", "PrivateDevices=yes"):
             with self.subTest(line=line):
                 self.assertIn(f"\n{line}\n", service)
-        for word in ("StateDirectory", "ReadWritePaths", "OnFailure", "Environment"):
+        self.assertTrue(repass.DEFAULT_STATE_DIR.endswith("/server-sentinel-usb-repass"))
+        for word in ("ReadWritePaths", "OnFailure", "Environment", "CAP_SYS_ADMIN", "CAP_DAC_OVERRIDE"):
             self.assertNotIn(word, service)
         self.assertLess(repass.RUN_WORST_SECONDS + 60, repass.UNIT_TIMEOUT_SECONDS)
         self.assertIn("WantedBy=timers.target", timer)
         self.assertIn("\nOnUnitActiveSec=5min\n", timer)
         self.assertNotIn("OnUnitInactiveSec", timer)
+        # Two consecutive timer runs (5 minutes apart) fit the window.
+        self.assertLess(repass.CONSECUTIVE_MIN_SECONDS, 300 - 30)
+        self.assertGreater(repass.CONSECUTIVE_MAX_SECONDS, 300 + 30 + repass.UNIT_TIMEOUT_SECONDS / 4)
         # The first timer run comes after the boot grace (Issue #402 (7)).
         self.assertIn("\nOnBootSec=10min\n", timer)
         self.assertLess(repass.BOOT_GRACE_SECONDS, 600)
         example = json.loads((directory / "usb-repass.example.json").read_text())
-        self.assertEqual({"instance", "devices"}, set(example))
+        self.assertEqual({"instance", "devices", "mode"}, set(example))
+        # Rolled out in check mode first (README).
+        self.assertEqual("check", example["mode"])
+
+    def test_the_mode_defaults_to_check_and_is_validated(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        config = base / "config.json"
+        for value, mode in (({"instance": "vm", "devices": ["cam1"]}, "check"),
+                            ({"instance": "vm", "devices": ["cam1"], "mode": "auto"}, "auto")):
+            config.write_text(json.dumps(value))
+            os.chmod(config, 0o600)
+            self.assertEqual(mode, repass.load_config(str(config), owner=os.getuid())[3])
+        for bad in ("AUTO", "", None, 1, "remove"):
+            config.write_text(json.dumps({"instance": "vm", "devices": ["cam1"], "mode": bad}))
+            with self.assertRaisesRegex(repass.Failure, "usb_repass_config_invalid"):
+                repass.load_config(str(config), owner=os.getuid())
 
     def test_standard_library_only(self):
         source = (ROOT / "infra/lxd/usb_repass.py").read_text()
         imports = {line.split()[1].split(".")[0] for line in source.splitlines()
                    if line.startswith(("import ", "from "))}
-        self.assertLessEqual(imports, {"argparse", "http", "json", "os", "re", "socket",
+        self.assertLessEqual(imports, {"argparse", "fcntl", "http", "json", "os", "re", "socket",
                                        "stat", "sys", "time"})
 
 

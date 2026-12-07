@@ -1,8 +1,9 @@
-# LXD host only (Issue #301, #405): the only trigger of the read-only check.
-# There is no udev rule any more: the check changes nothing, so it need not
-# react to a USB add within seconds, and the udev rule started runs on the
-# VM start's own USB resets (Issue #405, 19:56). Every 5 minutes, the default
-# `camera_offline_notification.after_seconds` of ServerSentinel.
+# LXD host only (Issue #301, #405): the only trigger of the check (and, in
+# auto mode, of the guarded re-pass). There is no udev rule: the udev rule of
+# PR #399 started runs on the VM start's own USB resets and removed the
+# cameras again (Issue #405, 19:56). Every 5 minutes, the default
+# `camera_offline_notification.after_seconds` of ServerSentinel; the auto
+# mode acts only after two consecutive runs (60 s to 15 min apart) agree.
 [Unit]
 Description=Periodic ServerSentinel host check for USB cameras not passed to the LXD VM
 

@@ -1,10 +1,13 @@
 # LXD host only (Issue #301, #405): report a serial-identified USB camera that
-# looks not passed to the ServerSentinel VM. Read-only (Owner decision
-# 2026-11-16): it sends only GET requests to LXD and changes nothing; the
-# re-pass is done by hand (infra/lxd/README.md). Started by the timer only.
-# The unit fails while a camera needs the Owner's attention, so it shows in
-# `systemctl --failed`. ServerSentinel and media-capture-agent get no root
-# for it.
+# looks not passed to the ServerSentinel VM. With `"mode": "check"` (the
+# default) it is read-only (Owner decision 2026-11-16): only GET requests to
+# LXD, nothing written. With `"mode": "auto"` (Owner decision 2026-12-07) it
+# also re-passes one camera per run when every guard agrees, including a
+# check inside the guest through LXD exec, and latches after any failure
+# (infra/lxd/README.md). Started by the timer only, never by udev. The unit
+# fails while a camera needs the Owner's attention or the latch is set, so it
+# shows in `systemctl --failed`. ServerSentinel and media-capture-agent get
+# no root for it.
 [Unit]
 Description=ServerSentinel host check for USB cameras not passed to the LXD VM
 After=snap.lxd.daemon.service
@@ -13,12 +16,18 @@ ConditionPathExists=/etc/server-sentinel-usb-repass.json
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I -S /usr/local/lib/server-sentinel-usb-repass/usb_repass.py --config /etc/server-sentinel-usb-repass.json
-# usb_repass.UNIT_TIMEOUT_SECONDS: a few LXD reads (30 s each at most), the
-# boot wait for LXD, a 5 s settle and a 2 s second sample.
-TimeoutStartSec=300
-# Reads /proc/<qemu pid>/fd (CAP_SYS_PTRACE), sysfs and, while it is still
-# there, the old state file; talks to the LXD unix socket only. No network,
-# no other capability, nothing writable.
+# usb_repass.UNIT_TIMEOUT_SECONDS: above RUN_WORST_SECONDS (the boot wait for
+# LXD, the reads, the settle and second sample, and in auto mode the guest
+# check, the backup, the remove, the add and the verification).
+TimeoutStartSec=1200
+# Reads /proc/<qemu pid>/fd (CAP_SYS_PTRACE) and sysfs; talks to the LXD unix
+# socket only (the guest check runs through LXD's own exec, so this process
+# needs nothing more for it). The only writable path is the state directory
+# (/var/lib/server-sentinel-usb-repass, 0700), written in auto mode only
+# (sightings, rate-cap times, device backups, latch, lock); the check mode
+# only reads it. No network, no other capability.
+StateDirectory=server-sentinel-usb-repass
+StateDirectoryMode=0700
 CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 AmbientCapabilities=
 NoNewPrivileges=yes
