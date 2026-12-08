@@ -19,6 +19,7 @@ import shutil
 import socketserver
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -1044,6 +1045,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("ETag", self.server.etag)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
+        if getattr(self.server, "trickle", False):
+            # One byte at a time, each well inside a per-recv timeout.
+            for index in range(len(data)):
+                try:
+                    self.wfile.write(data[index:index + 1])
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.05)
+            return
         self.wfile.write(data)
 
     def _body(self):
@@ -1284,12 +1295,17 @@ class LxdClientTests(unittest.TestCase):
         self.assertLessEqual(len(sleeps), repass.OPERATION_LIMIT_SECONDS + 1)
 
     def test_a_body_that_trickles_past_the_request_bound_is_a_failure(self):
-        # PR #442 review: the socket timeout bounds each recv only.
-        times = iter(range(0, 10 ** 6, 40))
-        client = repass.Lxd(self.path, monotonic=lambda: next(times))
+        # PR #442 review (Codex P2): the socket timeout bounds each recv only,
+        # and `read(n)` may receive many times; the whole request is bounded.
+        original = repass.REQUEST_TIMEOUT_SECONDS
+        repass.REQUEST_TIMEOUT_SECONDS = 0.3
+        self.addCleanup(setattr, repass, "REQUEST_TIMEOUT_SECONDS", original)
+        self.server.trickle = True
+        started = time.monotonic()
         with self.assertRaises(repass.Failure) as raised:
-            client.request("GET", "/1.0/instances/vm")
+            repass.Lxd(self.path).request("GET", "/1.0/instances/vm")
         self.assertEqual("usb_repass_lxd_unreachable", raised.exception.args[0])
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_device_updates_are_puts_with_the_etag_of_a_fresh_get(self):
         client = repass.Lxd(self.path)

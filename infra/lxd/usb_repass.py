@@ -189,7 +189,22 @@ class Lxd:
         self.sleep = sleep
 
     def request(self, method, url, body=None, etag=None, raw=False):
-        """`(status, etag, data)`: data is the JSON object, or the bytes when `raw`."""
+        """`(status, etag, data)`: data is the JSON object, or the bytes when `raw`.
+
+        One total bound of REQUEST_TIMEOUT_SECONDS for the connect, the
+        request, the headers and the body (PR #442 review): before every
+        blocking step the socket timeout is set to the time left, and the
+        body is read with `read1`, which returns after at most one receive,
+        so a peer that trickles cannot keep a request open past the bound.
+        """
+        deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
+
+        def left():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout()
+            return remaining
+
         connection = _UnixConnection(self.path)
         try:
             headers = {}
@@ -199,19 +214,22 @@ class Lxd:
                 payload = json.dumps(body).encode()
             if etag:
                 headers["If-Match"] = etag
+            connection.connect()
+            # Kept: `getresponse` may drop the connection's reference when the
+            # answer closes the connection, while the response still reads it.
+            sock = connection.sock
+            sock.settimeout(left())
             connection.request(method, url, body=payload, headers=headers)
+            sock.settimeout(left())
             response = connection.getresponse()
-            # The socket timeout bounds each recv only: a total bound for the
-            # body too (PR #442 review), read in chunks up to 1 MiB.
-            deadline = self.monotonic() + REQUEST_TIMEOUT_SECONDS
             content = b""
-            while len(content) < (1 << 20):
-                chunk = response.read(min(1 << 16, (1 << 20) - len(content)))
+            # `isclosed`: the whole body was read (the socket may be closed).
+            while len(content) < (1 << 20) and not response.isclosed():
+                sock.settimeout(left())
+                chunk = response.read1(min(1 << 16, (1 << 20) - len(content)))
                 if not chunk:
                     break
                 content += chunk
-                if self.monotonic() > deadline:
-                    raise Failure("usb_repass_lxd_unreachable")
             status, tag = response.status, response.getheader("ETag")
             data = content if raw else json.loads(content or b"{}")
         except (OSError, ValueError, http.client.HTTPException):
