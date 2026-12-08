@@ -3067,15 +3067,15 @@ Procedure: `infra/lxd/README.md` ("Auto mode", "Clearing the latch",
 "Switching to auto mode"). Owner decision 2026-12-07 reverses the
 notify-only decision of 2026-11-16 with mandatory guards (two consecutive
 sightings, one host node, no live QEMU fd and at least one deleted one, QEMU
-age, a guest-side check through LXD exec, one camera per run with
+age, a guest-side read of its USB sysfs through LXD's file API (GET only), one camera per run with
 verification, latch, rate cap, a backup before every remove; check mode the
 default). Mock-verified only (`tests/unit/test_lxd_usb_repass.py`,
 `AutoTests` / `LxdClientTests`: an in-memory LXD and a local unix-socket
-HTTP server standing in for LXD 5.21's instance PUT, operations and exec
-API). Not verified on the real host: LXD's exec answer for this VM (the
-`record-output` file paths under `/1.0/instances/<vm>/logs/`, their delete),
-the guest's USB sysfs listing the passed cameras with the host's serials,
-and that the instance PUT of a hot-plugged device behaves as
+HTTP server standing in for LXD 5.21's instance PUT, operations and file
+API). Verified read-only on the real host on 2026-12-08: the file API read
+of the guest's USB sysfs (`guest_usb("ss-main")`, 0.24 s) listed both
+passed C960 with exactly the host's vendor, product and serial. Not
+verified on the real host: that the instance PUT of a hot-plugged device behaves as
 `lxc config device remove` / `add`. Changing devices on the production host
 needs the Owner; the loss of a camera is never provoked on it. Record
 serials, bus/device numbers and file names only in the private record.
@@ -3117,9 +3117,8 @@ serials, bus/device numbers and file names only in the private record.
   and after moving the latch away the next run is back to normal;
 - [ ] the journal lines of auto runs carry only fixed words, device labels,
   reasons and counts (no serial, vendor/product id, bus or device number);
-  LXD's exec output files are gone after each run
-  (`sudo ls /var/snap/lxd/common/lxd/logs/<vm>/exec-output/` empty, or no
-  `usb_repass_guest_output_kept` line);
+  no auto run leaves a file under `/var/snap/lxd/common/lxd/logs/<vm>/`
+  (the guest check only reads);
 - [ ] back to `"mode": "check"`: no file in the state directory changes any
   more (`sha256sum` before and after a run).
 

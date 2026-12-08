@@ -32,7 +32,8 @@ Configuration `"mode"`:
   process, same host node), exactly one host node matches it, QEMU holds no
   live fd on that node and at least one fd on a deleted `/dev/bus/usb` node,
   QEMU is older than MIN_QEMU_AGE_SECONDS, and an independent check inside
-  the guest (LXD exec, the guest's USB sysfs) finds no device with the
+  the guest (the guest's USB sysfs, read through LXD's file API with GET
+  requests only) finds no device with the
   camera's vendor, product and serial. Any disagreement changes nothing.
   After the add, QEMU must hold the new node and the guest must list the
   camera. A failure after the remove has started, a run that died midway,
@@ -57,6 +58,7 @@ import socket
 import stat
 import sys
 import time
+import urllib.parse
 
 DEFAULT_SOCKET = "/var/snap/lxd/common/lxd/unix.socket"
 # The unit's StateDirectory. `state.json` there is only read: the pending
@@ -103,7 +105,11 @@ MAX_PER_DAY = 6
 # not finished within its limit counts as failed.
 OPERATION_POLL_SECONDS = 20
 OPERATION_LIMIT_SECONDS = 60
-EXEC_LIMIT_SECONDS = 30
+# The guest check: every read of the guest's sysfs starts within this limit.
+GUEST_LIMIT_SECONDS = 30
+GUEST_SYSFS = "/sys/bus/usb/devices"
+MAX_GUEST_ENTRIES = 256
+GUEST_ENTRY = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,31}\Z")
 # After the add: QEMU must hold the new node and the guest list the camera
 # within VERIFY_SECONDS, sampled every VERIFY_GAP_SECONDS, with at most
 # VERIFY_GUEST_ATTEMPTS guest checks.
@@ -121,15 +127,13 @@ CHECK_WORST_SECONDS = (LXD_WAIT_SECONDS + REQUEST_TIMEOUT_SECONDS + 2 * REQUEST_
 # An operation: its limit, then the last poll (started just before the
 # limit) and the read of the operation after an error body.
 OPERATION_WORST_EXTRA_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS
-# One guest check: the exec request, its operation, the output read (or, when
-# the wait failed, the operation read) and the two deletes of the output files.
-EXEC_WORST_SECONDS = (REQUEST_TIMEOUT_SECONDS + EXEC_LIMIT_SECONDS + OPERATION_WORST_EXTRA_SECONDS
-                      + 3 * REQUEST_TIMEOUT_SECONDS)
+# One guest check: its limit, then the last read (started just before it).
+GUEST_WORST_SECONDS = GUEST_LIMIT_SECONDS + REQUEST_TIMEOUT_SECONDS
 # One device update: the fresh GET, the PUT and its operation.
 PUT_WORST_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS + OPERATION_LIMIT_SECONDS + OPERATION_WORST_EXTRA_SECONDS
-VERIFY_WORST_SECONDS = VERIFY_SECONDS + VERIFY_GAP_SECONDS + EXEC_WORST_SECONDS
+VERIFY_WORST_SECONDS = VERIFY_SECONDS + VERIFY_GAP_SECONDS + GUEST_WORST_SECONDS
 # The guard's guest check, the backup read, the remove, the add, the check.
-AUTO_WORST_SECONDS = (EXEC_WORST_SECONDS + REQUEST_TIMEOUT_SECONDS + 2 * PUT_WORST_SECONDS
+AUTO_WORST_SECONDS = (GUEST_WORST_SECONDS + REQUEST_TIMEOUT_SECONDS + 2 * PUT_WORST_SECONDS
                       + VERIFY_WORST_SECONDS)
 RUN_WORST_SECONDS = CHECK_WORST_SECONDS + AUTO_WORST_SECONDS
 # The unit's TimeoutStartSec leaves a margin above it for the interpreter
@@ -143,28 +147,6 @@ ATTENTION = "usb_repass_attention see=infra/lxd/README.md#manual-re-pass"
 LATCHED = "usb_repass_latched see=infra/lxd/README.md#clearing-the-latch"
 # The writable instance fields a PUT takes (as `lxc config device` sends).
 PUT_KEYS = ("architecture", "config", "devices", "ephemeral", "profiles", "stateful", "description")
-# Run inside the guest by LXD exec: every USB device of the guest's sysfs as
-# `dev<TAB>vendor<TAB>product<TAB>serial`, then `end`. Shell builtins only
-# (no PATH, no tool in the guest); a fixed text, no value is put into it.
-# The host matches the lines, so the serial never leaves the host's memory
-# except in the exec output file LXD writes, which is deleted after reading.
-# Interfaces (`1-1:1.0`) are not devices and are skipped; a device whose
-# vendor or product cannot be read (for example while the guest re-enumerates
-# it) prints `bad`, so the whole check fails closed (PR #442 review): it could
-# be the camera itself.
-GUEST_SCRIPT = (
-    'for d in /sys/bus/usb/devices/*; do '
-    'case "${d##*/}" in *:*) continue;; esac; '
-    'v=; p=; s=; '
-    '[ -r "$d/idVendor" ] && read -r v < "$d/idVendor"; '
-    '[ -r "$d/idProduct" ] && read -r p < "$d/idProduct"; '
-    '[ -r "$d/serial" ] && read -r s < "$d/serial"; '
-    'if [ -z "$v" ] || [ -z "$p" ]; then echo bad; continue; fi; '
-    "printf 'dev\\t%s\\t%s\\t%s\\n' \"$v\" \"$p\" \"$s\"; "
-    'done; echo end'
-)
-
-
 class Failure(Exception):
     """A fixed, value-free reason."""
 
@@ -196,14 +178,14 @@ class _UnixConnection(http.client.HTTPConnection):
 class Lxd:
     """The LXD REST calls this needs, over the local unix socket.
 
-    The check mode uses `instance` and `state` (GET only). `put_devices`,
-    `guest_usb` and the deletes of the exec output are used by the auto mode
-    only.
+    The check mode uses `instance` and `state` (GET only). `put_devices` (the
+    only write) and `guest_usb` (GET only) are used by the auto mode only.
     """
 
-    def __init__(self, path, monotonic=time.monotonic):
+    def __init__(self, path, monotonic=time.monotonic, sleep=time.sleep):
         self.path = path
         self.monotonic = monotonic
+        self.sleep = sleep
 
     def request(self, method, url, body=None, etag=None, raw=False):
         """`(status, etag, data)`: data is the JSON object, or the bytes when `raw`."""
@@ -270,6 +252,10 @@ class Lxd:
                 if outcome == "Success":
                     return metadata
             if outcome in ("Running", "Pending") and self.monotonic() < deadline:
+                if status != 200:
+                    # The wait itself was refused at once: no tight loop
+                    # (PR #442 review).
+                    self.sleep(1)
                 continue
             raise Failure("usb_repass_operation_failed")
 
@@ -326,85 +312,65 @@ class Lxd:
         self.wait_operation(operation, OPERATION_LIMIT_SECONDS)
 
     def guest_usb(self, name):
-        """`{(vendor, product, serial)}` of the guest's USB devices, through LXD exec."""
-        body = {"command": ["/bin/sh", "-c", GUEST_SCRIPT], "environment": {"LANG": "C"},
-                "interactive": False, "wait-for-websocket": False, "record-output": True}
-        status, _, data = self.request("POST", f"/1.0/instances/{name}/exec", body)
-        operation = self._operation(status, data)
-        if operation is None:
-            raise Failure("usb_repass_guest_exec_refused")
-        # LXD 5.21 opens `exec_<operation id>.stdout/.stderr` when the exec
-        # starts and names them so: whatever the operation reports (or fails
-        # to), these are deleted too, which unlinks them even while the exec
-        # still writes (PR #442 review).
-        uuid = operation.rsplit("/", 1)[1]
-        base = f"/1.0/instances/{name}/logs/exec-output/exec_{uuid}"
-        paths = {"1": f"{base}.stdout", "2": f"{base}.stderr"}
-        guessed = set(paths.values())
+        """`{(vendor, product, serial)}` of the guest's USB devices, through LXD's file API.
+
+        GET requests only (PR #442 review): LXD's lxd-agent in the VM answers
+        each read, nothing runs in the guest on our behalf and nothing is
+        written on the host, so a guest cannot fill the host's disk and no
+        file with the guest's serials is left behind. Each answer is read up
+        to 1 MiB into memory. Interfaces (`1-1:1.0`) are skipped; a device
+        whose vendor or product cannot be read (for example while the guest
+        re-enumerates it) becomes `bad`, so the whole check fails closed: it
+        could be the camera itself.
+        """
+        deadline = self.monotonic() + GUEST_LIMIT_SECONDS
+
+        def read(path):
+            if self.monotonic() >= deadline:
+                raise Failure("usb_repass_guest_timeout")
+            query = urllib.parse.quote(path, safe="/")
+            status, _, content = self.request("GET", f"/1.0/instances/{name}/files?path={query}", raw=True)
+            return status, content
+
+        status, content = read(GUEST_SYSFS)
         try:
-            try:
-                metadata = self.wait_operation(operation, EXEC_LIMIT_SECONDS)
-            except Failure:
-                # The output may still be written: also the paths the
-                # operation names, if it can still be read.
-                reported = self._output_paths(name, self.operation_metadata(operation))
-                paths.update(reported)
-                guessed -= set(reported.values())
-                raise
-            result = metadata.get("metadata")
-            if not isinstance(result, dict):
-                raise Failure("usb_repass_guest_exec_failed")
-            reported = self._output_paths(name, metadata)
-            paths.update(reported)
-            guessed -= set(reported.values())
-            if result.get("return") != 0:
-                raise Failure("usb_repass_guest_exec_failed")
-            status, _, content = self.request("GET", paths["1"], raw=True)
-            if status != 200:
-                raise Failure("usb_repass_guest_exec_failed")
-            return parse_guest(content)
-        finally:
-            # The output lists the guest's serials: removed from LXD's log
-            # directory once read (or once the exec failed).
-            self._delete_outputs(paths, guessed)
-
-    @staticmethod
-    def _output_paths(name, metadata):
-        result = metadata.get("metadata") if isinstance(metadata, dict) else None
-        output = result.get("output") if isinstance(result, dict) else None
-        prefix = f"/1.0/instances/{name}/logs/"
-        paths = output if isinstance(output, dict) else {}
-        return {key: path for key, path in paths.items()
-                if isinstance(path, str) and path.startswith(prefix) and ".." not in path
-                and "?" not in path}
-
-    def _delete_outputs(self, paths, guessed=frozenset()):
-        for path in dict.fromkeys(paths.values()):
-            try:
-                status, _, _ = self.request("DELETE", path)
-                # 404 on a path LXD reported: already gone. On a guessed path
-                # it may also mean the guess is wrong and the real file is
-                # elsewhere, so it is reported (PR #442 review) while no
-                # reported path proves where the output went.
-                kept = status not in (200, 404)
-                maybe = status == 404 and path in guessed and len(guessed) == len(dict.fromkeys(paths.values()))
-            except Failure:
-                kept, maybe = True, False
-            if kept:
-                log("usb_repass_guest_output_kept")
-            elif maybe:
-                log("usb_repass_guest_output_maybe_kept")
+            listing = json.loads(content).get("metadata") if status == 200 else None
+        except (ValueError, AttributeError):
+            listing = None
+        if (not isinstance(listing, list) or not listing or len(listing) > MAX_GUEST_ENTRIES
+                or not all(isinstance(entry, str) for entry in listing)):
+            raise Failure("usb_repass_guest_unreadable")
+        lines = []
+        for entry in sorted(listing):
+            if ":" in entry:
+                continue
+            if not GUEST_ENTRY.match(entry):
+                raise Failure("usb_repass_guest_unreadable")
+            values = []
+            for attribute in ("idVendor", "idProduct", "serial"):
+                status, content = read(f"{GUEST_SYSFS}/{entry}/{attribute}")
+                if status == 404:
+                    content = b""
+                elif status != 200 or not isinstance(content, bytes):
+                    raise Failure("usb_repass_guest_unreadable")
+                values.append(content.split(b"\n", 1)[0].strip())
+            vendor, product, serial = values
+            lines.append(b"dev\t" + vendor + b"\t" + product + b"\t" + serial
+                         if vendor and product else b"bad")
+        lines.append(b"end")
+        return parse_guest(b"\n".join(lines))
 
 
 def parse_guest(content):
-    """The guest script's output as `{(vendor, product, serial)}`; anything else is a Failure."""
+    """The guest's devices as lines (`dev<TAB>vendor<TAB>product<TAB>serial` or
+    `bad`, then `end`) to `{(vendor, product, serial)}`; anything else is a Failure."""
     try:
         lines = content.decode("utf-8", "strict").split("\n")
     except (AttributeError, UnicodeDecodeError):
         raise Failure("usb_repass_guest_output_invalid") from None
     while lines and lines[-1] == "":
         lines.pop()
-    # `end` proves the script ran to its end; a guest with no USB device at
+    # `end` closes the listing; a guest with no USB device at
     # all (not even a root hub) is not a guest whose answer can be trusted.
     if len(lines) < 2 or lines[-1] != "end":
         raise Failure("usb_repass_guest_output_invalid")
@@ -753,6 +719,19 @@ def latch(directory, reason, name, now):
         log(f"usb_repass_auto_latch reason={reason}", name)
 
 
+def newest_backup(directory, name):
+    """The newest backup of `name`'s configuration, or None (also when unreadable)."""
+    try:
+        names = sorted(n for n in os.listdir(directory)
+                       if n.startswith(BACKUP_PREFIX) and n.endswith(f"-{name}.json"))
+        if not names:
+            return None
+        with open(os.path.join(directory, names[-1]), "rb") as handle:
+            return json.loads(handle.read(1 << 20))
+    except (OSError, ValueError):
+        return None
+
+
 def verify(lxd, instance, key, pid, sleep, monotonic, sysfs, proc):
     """Whether QEMU holds the camera's one host node and the guest lists the camera."""
     deadline = monotonic() + VERIFY_SECONDS
@@ -778,8 +757,8 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
            sysfs, proc):
     """Remove and add `name` again; True when verified. Anything else leaves the latch.
 
-    The order makes every interruption safe: the backup and the rate-cap
-    stamp are written first, then the latch (`in_progress`), and only then is
+    The order makes every interruption safe: the backup is written first,
+    then the latch (`in_progress`), then the rate-cap stamp, and only then is
     the remove sent. Only a verified add removes the latch again; a refusal
     before anything was sent removes it too (nothing changed).
     """
@@ -799,8 +778,9 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
         log("usb_repass_auto_skipped reason=changed", name)
         return False
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(moment))
-    write_private(directory, f"{BACKUP_PREFIX}{stamp}-{name}.json",
-                  {"instance": instance, "devices": devices}, exclusive=True)
+    backup = {"instance": instance, "devices": devices}
+    if newest_backup(directory, name) != backup:
+        write_private(directory, f"{BACKUP_PREFIX}{stamp}-{name}.json", backup, exclusive=True)
     # The latch before the stamp (PR #442 review): a failed latch write
     # leaves no rate-cap stamp for a re-pass that never started.
     latch(directory, "in_progress", name, moment)
@@ -822,12 +802,13 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
             _fsync_dir(directory)
         except OSError:
             raise Failure("usb_repass_state_unwritable") from None
-        # The attempt keeps its rate-cap stamp (PR #442 review), so a refusal
-        # that repeats (a `412` every time) is bounded by the cap and then
-        # latches; only a device that changed before anything was sent does
-        # not count. After the latch is gone, so a failed save cannot leave
-        # a false `in_progress`.
-        if error.args[0] == "usb_repass_changed" and state.history and state.history[-1] == [name, moment]:
+        # Nothing changed, so not a re-pass for the rate cap: a single
+        # transient `412` must not cap the next attempt (PR #442 review). A
+        # refusal that repeats costs one GET and one refused PUT per attempt
+        # and no new backup (an identical one is not written again). After
+        # the latch is gone, so a failed save cannot leave a false
+        # `in_progress`.
+        if state.history and state.history[-1] == [name, moment]:
             state.history.pop()
             state.save()
         return False

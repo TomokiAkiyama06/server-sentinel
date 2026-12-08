@@ -20,6 +20,7 @@ import socketserver
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -887,17 +888,18 @@ class AutoTests(unittest.TestCase):
         self.assertIn("usb_repass_auto_skipped reason=guest_has_camera device=cam1", lines)
         self.assertIsNone(self.latch())
 
-    def test_a_repeated_412_is_bounded_by_the_cap_and_a_refusal_latches(self):
-        # PR #442 review: a refusal that repeats must not retry for ever.
+    def test_a_412_neither_counts_nor_piles_up_backups_and_a_refusal_latches(self):
+        # PR #442 review: a transient 412 must not cap the next attempt, and
+        # a 412 that repeats writes no new backup each time.
         self.lxd.failures["remove"] = repass.NotSent("usb_repass_update_precondition_failed")
         self.two_runs()
-        self.assertEqual(["cam1"], [e[0] for e in self.auto_state()["history"]])
+        self.assertEqual([], self.auto_state()["history"])
         self.assertIsNone(self.latch())
-        self.advance()
-        self.run_once()
-        self.advance()
-        _, lines = self.run_once()
-        self.assertIn("usb_repass_auto_latch reason=rate_cap device=cam1", lines)
+        for _ in range(2):
+            self.advance()
+            self.run_once()
+        self.assertIsNone(self.latch())
+        self.assertEqual(1, len(self.backups()))
         # A 4xx refusal latches at once (nothing changed).
         self.setUp()
         self.lxd.failures["remove"] = repass.NotSent("usb_repass_update_refused")
@@ -1003,21 +1005,6 @@ class GuestOutputTests(unittest.TestCase):
                 with self.assertRaisesRegex(repass.Failure, "usb_repass_guest_output_invalid"):
                     repass.parse_guest(bad)
 
-    def test_the_guest_script_reads_sysfs_as_the_host_does(self):
-        # The fixed script, run by /bin/sh against a synthetic sysfs.
-        base = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, base, True)
-        host = Host(base)
-        host.plug(SERIAL_1, 1, 15)
-        host.plug("SYNTH 0002", 2, 3)
-        (host.sysfs / "1-15:1.0").mkdir()  # an interface: no idVendor
-        script = repass.GUEST_SCRIPT.replace("/sys/bus/usb/devices", str(host.sysfs))
-        import subprocess
-        output = subprocess.run(["/bin/sh", "-c", script], capture_output=True, check=True,
-                                env={}).stdout
-        self.assertEqual(set(repass.host_nodes(str(host.sysfs))), repass.parse_guest(output))
-
-
 class _Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -1060,8 +1047,26 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._reply(200, {"type": "sync", "metadata": operation})
         elif self.path.startswith("/1.0/operations/") and self.path.split("/")[3] in server.operations:
             self._reply(200, {"type": "sync", "metadata": server.operations[self.path.split("/")[3]]})
-        elif self.path in server.logs:
-            self._reply(200, server.logs[self.path], raw=True)
+        elif self.path.startswith("/1.0/instances/vm/files?path="):
+            self._file(urllib.parse.unquote(self.path.split("=", 1)[1]))
+        else:
+            self._reply(404, {"error": "not found"})
+
+    def _file(self, path):
+        # LXD's file API through lxd-agent: a directory is a JSON listing, a
+        # file (also through a symlinked directory) its bytes, else 404.
+        server = self.server
+        if server.file_status is not None:
+            self._reply(server.file_status, {"error": "refused"})
+            return
+        if not path.startswith(repass.GUEST_SYSFS):
+            self._reply(404, {"error": "not found"})
+            return
+        local = Path(str(server.guest_sysfs) + path[len(repass.GUEST_SYSFS):])
+        if local.is_dir():
+            self._reply(200, {"type": "sync", "metadata": sorted(os.listdir(local))})
+        elif local.is_file():
+            self._reply(200, local.read_bytes(), raw=True)
         else:
             self._reply(404, {"error": "not found"})
 
@@ -1084,31 +1089,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._operation(None)
 
     def do_POST(self):
-        server = self.server
-        body = self._body()
-        server.seen.append(("POST", self.path, None, body))
-        if self.path != "/1.0/instances/vm/exec":
-            self._reply(404, {"error": "not found"})
-            return
-        output = {"1": "/1.0/instances/vm/logs/exec-output/exec_1.stdout",
-                  "2": "/1.0/instances/vm/logs/exec-output/exec_1.stderr"}
-        server.logs = {output["1"]: server.guest_output, output["2"]: b""}
-        if not server.exec_output_published:
-            # Still running: named after the operation, not yet in its metadata.
-            uuid = f"00000000-0000-0000-0000-{len(server.operations):012d}"
-            base = f"/1.0/instances/vm/logs/exec-output/exec_{uuid}"
-            server.logs = ({f"{base}.stdout": server.guest_output, f"{base}.stderr": b""}
-                           if server.logs_written else {})
-            self._operation({})
-            return
-        self._operation({"return": server.exec_return, "output": output})
+        self.server.seen.append(("POST", self.path, None, self._body()))
+        self._reply(404, {"error": "not found"})
 
     def do_DELETE(self):
         self.server.seen.append(("DELETE", self.path))
-        if self.server.logs.pop(self.path, None) is None:
-            self._reply(404, {"error": "not found"})
-        else:
-            self._reply(200, {"type": "sync", "metadata": {}})
+        self._reply(404, {"error": "not found"})
 
     do_PATCH = do_DELETE
 
@@ -1134,12 +1120,14 @@ class LxdClientTests(unittest.TestCase):
         self.server.operations = {}
         self.server.operation_status = "Success"
         self.server.wait_errors = 0
-        self.server.exec_output_published = True
-        self.server.logs_written = True
         self.server.final_status = None
-        self.server.logs = {}
-        self.server.guest_output = f"dev\t1d6b\t0003\tx\ndev\t{VENDOR}\t{PRODUCT}\t{SERIAL_1}\nend\n".encode()
-        self.server.exec_return = 0
+        # The guest's sysfs, served through the file API.
+        guest = Path(directory) / "guest"
+        guest.mkdir()
+        self.guest = Host(guest)
+        self.guest.plug(SERIAL_1, 1, 15)
+        self.server.guest_sysfs = self.guest.sysfs
+        self.server.file_status = None
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -1201,53 +1189,6 @@ class LxdClientTests(unittest.TestCase):
             client.put_devices("vm", lambda d: d, require=lambda d: True)
         self.assertEqual("usb_repass_update_precondition_failed", raised.exception.args[0])
 
-    def test_a_failed_exec_wait_still_deletes_the_output(self):
-        # PR #442 review: the output (guest serials) must not stay behind.
-        self.server.operation_status = "Failure"
-        self.server.wait_errors = 1
-        client = repass.Lxd(self.path)
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output), self.assertRaises(repass.Failure):
-            client.guest_usb("vm")
-        deletes = [seen[1] for seen in self.server.seen if seen[0] == "DELETE"]
-        self.assertEqual(2, len(deletes))
-        self.assertEqual({}, self.server.logs)
-        self.assertNotIn("usb_repass_guest_output", output.getvalue())
-
-    def test_an_unfinished_exec_deletes_its_output_by_its_operation_id(self):
-        # PR #442 review: LXD 5.21 names the files after the operation and has
-        # not published them in the metadata yet.
-        self.server.operation_status = "Running"
-        self.server.wait_errors = 10 ** 6
-        self.server.exec_output_published = False
-        times = iter(range(0, 10 ** 6, 40))
-        client = repass.Lxd(self.path)
-        client.monotonic = lambda: next(times)
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output), self.assertRaises(repass.Failure):
-            client.guest_usb("vm")
-        deletes = [seen[1] for seen in self.server.seen if seen[0] == "DELETE"]
-        uuid = "00000000-0000-0000-0000-000000000000"
-        self.assertEqual([f"/1.0/instances/vm/logs/exec-output/exec_{uuid}.stdout",
-                          f"/1.0/instances/vm/logs/exec-output/exec_{uuid}.stderr"], deletes)
-        self.assertEqual({}, self.server.logs)
-        self.assertNotIn("usb_repass_guest_output_kept", output.getvalue())
-
-    def test_an_output_that_was_never_written_is_not_reported_as_kept(self):
-        # PR #442 review: 404 on the delete means nothing is left behind.
-        self.server.operation_status = "Failure"
-        self.server.wait_errors = 1
-        self.server.exec_output_published = False
-        self.server.logs_written = False
-        client = repass.Lxd(self.path)
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output), self.assertRaises(repass.Failure):
-            client.guest_usb("vm")
-        self.assertEqual(2, len([seen for seen in self.server.seen if seen[0] == "DELETE"]))
-        self.assertNotIn("usb_repass_guest_output_kept", output.getvalue())
-        # Only guessed paths, both 404: the guess may be wrong, so it is said.
-        self.assertIn("usb_repass_guest_output_maybe_kept", output.getvalue())
-
     def test_an_outright_refusal_of_an_update_is_not_sent(self):
         # PR #442 review: a 4xx without an operation changed nothing.
         client = repass.Lxd(self.path)
@@ -1262,15 +1203,59 @@ class LxdClientTests(unittest.TestCase):
             client.put_devices("vm", lambda d: d, require=lambda d: True)
         self.assertEqual("usb_repass_update_refused", raised.exception.args[0])
 
-    def test_output_paths_the_operation_does_not_name_are_still_deleted(self):
-        # PR #442 review: an exec that finished without usable output paths.
-        self.server.exec_output_published = False
-        client = repass.Lxd(self.path)
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output), self.assertRaises(repass.Failure):
-            client.guest_usb("vm")
-        self.assertEqual({}, self.server.logs)
-        self.assertNotIn("usb_repass_guest_output_kept", output.getvalue())
+    def test_the_guest_check_reads_sysfs_as_the_host_does_with_get_requests_only(self):
+        # PR #442 review: LXD's file API, nothing runs in the guest and
+        # nothing is written on the host.
+        self.guest.plug("SYNTH 0002", 2, 3)
+        (self.guest.sysfs / "1-15:1.0").mkdir()  # an interface: no idVendor
+        (self.guest.sysfs / "usb1").mkdir()      # a root hub: no serial
+        (self.guest.sysfs / "usb1" / "idVendor").write_text("1d6b\n")
+        (self.guest.sysfs / "usb1" / "idProduct").write_text("0002\n")
+        found = repass.Lxd(self.path).guest_usb("vm")
+        self.assertEqual(set(repass.host_nodes(str(self.guest.sysfs))) | {("1d6b", "0002", "")}, found)
+        self.assertEqual({"GET"}, {seen[0] for seen in self.server.seen})
+
+    def test_a_guest_device_whose_vendor_cannot_be_read_fails_the_check(self):
+        # Fail closed: it could be the camera itself (PR #442 review).
+        (self.guest.sysfs / "1-15" / "idVendor").unlink()
+        with self.assertRaises(repass.Failure) as raised:
+            repass.Lxd(self.path).guest_usb("vm")
+        self.assertEqual("usb_repass_guest_device_unreadable", raised.exception.args[0])
+
+    def test_a_guest_read_that_is_refused_or_too_slow_is_a_failure(self):
+        self.server.file_status = 500
+        with self.assertRaises(repass.Failure) as raised:
+            repass.Lxd(self.path).guest_usb("vm")
+        self.assertEqual("usb_repass_guest_unreadable", raised.exception.args[0])
+        self.server.file_status = None
+        times = iter(range(0, 10 ** 6, 20))
+        with self.assertRaises(repass.Failure) as raised:
+            repass.Lxd(self.path, monotonic=lambda: next(times)).guest_usb("vm")
+        self.assertEqual("usb_repass_guest_timeout", raised.exception.args[0])
+
+    def test_a_wait_refused_at_once_backs_off_instead_of_looping(self):
+        # PR #442 review: no tight loop against the LXD socket.
+        sleeps = []
+        clock = [0.0]
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+        client = repass.Lxd(self.path, monotonic=lambda: clock[0], sleep=sleep)
+        real = client.request
+
+        def refused_wait(method, path, body=None, etag=None, raw=False):
+            if "/wait?" in path:
+                return 500, None, {"type": "error"}
+            if path.startswith("/1.0/operations/"):
+                return 200, None, {"type": "sync", "metadata": {"status": "Running"}}
+            return real(method, path, body, etag, raw)
+        client.request = refused_wait
+        self.server.operation_status = "Running"
+        with self.assertRaises(repass.Failure):
+            client.put_devices("vm", lambda d: d, require=lambda d: True)
+        self.assertTrue(sleeps)
+        self.assertLessEqual(len(sleeps), repass.OPERATION_LIMIT_SECONDS + 1)
 
     def test_device_updates_are_puts_with_the_etag_of_a_fresh_get(self):
         client = repass.Lxd(self.path)
@@ -1313,38 +1298,6 @@ class LxdClientTests(unittest.TestCase):
         with self.assertRaisesRegex(repass.Failure, "usb_repass_operation_failed"):
             client.put_devices("vm", dict, require=lambda d: True)
 
-    def test_the_guest_check_execs_the_fixed_script_and_deletes_its_output(self):
-        client = repass.Lxd(self.path)
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            found = client.guest_usb("vm")
-        self.assertEqual({("1d6b", "0003", "x"), (VENDOR, PRODUCT, SERIAL_1)}, found)
-        method, path, _, body = self.server.seen[0]
-        self.assertEqual(("POST", "/1.0/instances/vm/exec"), (method, path))
-        self.assertEqual(["/bin/sh", "-c", repass.GUEST_SCRIPT], body["command"])
-        self.assertIs(True, body["record-output"])
-        self.assertIs(False, body["interactive"])
-        self.assertIs(False, body["wait-for-websocket"])
-        # No value is put into the command.
-        self.assertNotIn(SERIAL_1, json.dumps(body))
-        self.assertEqual({}, self.server.logs)
-        self.assertEqual(2, sum(1 for seen in self.server.seen if seen[0] == "DELETE"))
-        self.assertEqual("", output.getvalue())
-
-    def test_a_failed_guest_check_is_a_failure_and_still_deletes_the_output(self):
-        client = repass.Lxd(self.path)
-        for setting, value, word in (("exec_return", 127, "usb_repass_guest_exec_failed"),
-                                     ("guest_output", b"dev\t1d6b\n", "usb_repass_guest_output_invalid"),
-                                     ("operation_status", "Failure", "usb_repass_operation_failed")):
-            with self.subTest(setting=setting):
-                setattr(self.server, setting, value)
-                with self.assertRaisesRegex(repass.Failure, word):
-                    client.guest_usb("vm")
-                if setting != "operation_status":
-                    self.assertEqual({}, self.server.logs)
-                setattr(self.server, setting, {"exec_return": 0, "operation_status": "Success",
-                                               "guest_output": b"end\n"}[setting])
-
     def test_unreadable_answers_raise_fixed_words(self):
         client = repass.Lxd(self.path)
         self.server.instance_body = ["not", "an", "object"]
@@ -1372,13 +1325,11 @@ class PackagingTests(unittest.TestCase):
 
     def test_write_requests_and_writes_live_only_on_the_auto_path(self):
         import ast
-        # LXD writes: only the device update and the guest check.
+        # LXD writes: only the device update.
         writes = self._functions_using(lambda n: isinstance(n, ast.Constant)
                                        and n.value in ("PUT", "POST", "DELETE", "PATCH"))
-        self.assertEqual({"put_devices", "guest_usb", "_delete_outputs"}, writes)
-        deletes = self._functions_using(lambda n: isinstance(n, ast.Attribute)
-                                        and n.attr == "_delete_outputs")
-        self.assertEqual({"guest_usb"}, deletes)
+        # The guest check reads only (PR #442 review): no exec, no file on the host.
+        self.assertEqual({"put_devices"}, writes)
         # Their callers: the auto mode only.
         updates = self._functions_using(lambda n: isinstance(n, ast.Attribute)
                                         and n.attr in ("put_devices", "guest_usb"))
@@ -1444,7 +1395,7 @@ class PackagingTests(unittest.TestCase):
         imports = {line.split()[1].split(".")[0] for line in source.splitlines()
                    if line.startswith(("import ", "from "))}
         self.assertLessEqual(imports, {"argparse", "fcntl", "http", "json", "os", "re", "socket",
-                                       "stat", "sys", "time"})
+                                       "stat", "sys", "time", "urllib"})
 
 
 if __name__ == "__main__":

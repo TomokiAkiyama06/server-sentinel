@@ -110,30 +110,28 @@ changed and the run says why (`usb_repass_auto_waiting` or
 | it was `looks_unpassed` in the **previous run too**, 60 s to 7.5 min earlier on the monotonic clock (1.5 timer intervals; a stepped wall clock does not count), with the same QEMU process (pid **and** start time, so a new QEMU after a host reboot never counts) and the same host node (remembered in `auto.json`); a timer run in between that recorded no sighting (check mode, a latched run, a run blocked by pending records or a busy lock, a host reboot) leaves a gap too long to count, and a run that judged differently replaces the sighting, so the count starts again. A manual `--check` run records nothing and does not break the count | `usb_repass_auto_waiting` |
 | no leftover pending record of the 2026-11-08 version, and its `state.json` readable ("Leftover pending records" below) | `reason=pending_records`: nothing acted on |
 | QEMU holds at least one fd on a **deleted** `/dev/bus/usb` node (the signature of the re-enumeration this repairs). This counts the whole QEMU process, not this camera: a deleted node cannot be mapped back to a camera, so another camera's leftover fd also satisfies it, and the guest check is what decides | `reason=no_deleted_fd` |
-| **guest check** (independent of the host signal): LXD exec runs a fixed shell script in the guest that lists the guest's USB sysfs; it must succeed, end with its end marker, list at least one device, print no `bad` line (a device, not an interface, whose vendor or product cannot be read, for example while the guest re-enumerates it), and list **no** device with the camera's vendor, product and serial | `reason=guest_unreadable` / `reason=guest_has_camera` |
+| **guest check** (independent of the host signal): the guest's USB sysfs (`/sys/bus/usb/devices`) is read through LXD's file API (GET requests only, answered by the LXD agent in the VM; nothing runs in the guest for it and nothing is written on the host); every read must succeed within 30 s, the listing must hold at least one device, no device (an interface such as `1-1:1.0` is not one) may have an unreadable vendor or product (for example while the guest re-enumerates it), and **no** device may have the camera's vendor, product and serial | `reason=guest_unreadable` / `reason=guest_has_camera` |
 | right after the guest check, the host node and QEMU's fds are unchanged | `reason=host_changed` |
 | the guest's listing is comparable: every camera the host judges `held` is in it with the same vendor, product and serial, and no guest device of a candidate's vendor and product has a serial that matches no configured camera (an empty or unreadable serial; this also covers the case with no camera held, as on 2026-11-08). Otherwise a camera missing from it proves nothing | `reason=guest_inconsistent`: nothing acted on |
-| rate cap, only for the one camera every guard above let through (a capped camera the guest still lists does not latch): no re-pass of this camera in the last hour, fewer than 6 re-passes (all cameras) in the last 24 h; a remove refused before anything was sent still counts (so a refusal that repeats, a `412` every run, ends in this latch instead of a retry every run), except a device that changed before the PUT | **latch** `reason=rate_cap` |
+| rate cap, only for the one camera every guard above let through (a capped camera the guest still lists does not latch): no re-pass of this camera in the last hour, fewer than 6 re-passes (all cameras) in the last 24 h; a remove refused before anything was sent (a `412`) does not count; one that repeats costs a GET and a refused PUT per attempt and writes no new backup (an identical backup is not written again) | **latch** `reason=rate_cap` |
 
 The guest check is the protection against the 2026-11-08 incident: there the
 host signal was wrong while the guest had both cameras, so the guest guard
 would have stopped it. A guest that still lists a camera that delivers
 nothing (seen once, 2026-10-19) is therefore also left to the manual
-procedure. The guest output is parsed strictly on purpose: a line that
-cannot be read could be the camera itself, so skipping it would let the
-guard pass; any such line makes the check `guest_unreadable`. On the real VM
-(2026-12-08, read-only exec of the script) the guest listed both C960 with
-exactly the vendor, product and serial the host reads, and no `bad` line. On 2026-12-07 and 2026-12-08 the guest had lost the camera on
-every drop, so the guard let the re-pass through. The guest check needs the LXD agent in the VM (as `lxc exec`
-does) and nothing in the guest besides `/bin/sh`; LXD writes the script's
-output (the guest's USB serials) to its log directory on the host, and the
-run deletes it after reading, also when the exec failed (found from the
-operation; when the exec has not finished, by the names LXD 5.21 gives them,
-`exec_<operation id>.stdout/.stderr`, which unlinks them even while the exec
-still writes; `usb_repass_guest_output_kept` if a delete fails (a `404` on a
-path LXD reported is not); `usb_repass_guest_output_maybe_kept` when only the
-guessed names were known and both answered `404` (never written, or the
-real files are elsewhere: look in that directory); it is root-only under `/var/snap/lxd/common/lxd/logs/<vm>/exec-output/`).
+procedure. The guest's answer is read strictly on purpose: a device that cannot be
+read could be the camera itself, so skipping it would let the guard pass;
+any such device makes the check `guest_unreadable`. On the real VM
+(2026-12-08, read-only file API reads, 0.24 s) the guest listed both C960
+with exactly the vendor, product and serial the host reads. On 2026-12-07
+and 2026-12-08 the guest had lost the camera on every drop, so the guard
+would have let the re-pass through. The guest check needs the LXD agent in
+the VM (as `lxc exec` and `lxc file` do). An earlier version of this pull
+request ran a shell script through LXD exec with `record-output`; it was
+replaced because that exec cannot be cancelled in LXD 5.21 and its output
+file is written on the host, so a guest that never ends could fill the
+host's disk (PR #442 review). The file API reads each answer into memory
+(at most 1 MiB) and writes nothing.
 
 The re-pass, in this order (each step durable before the next):
 

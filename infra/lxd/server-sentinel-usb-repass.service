@@ -3,7 +3,7 @@
 # default) it is read-only (Owner decision 2026-11-16): only GET requests to
 # LXD, nothing written. With `"mode": "auto"` (Owner decision 2026-12-07) it
 # also re-passes one camera per run when every guard agrees, including a
-# check inside the guest through LXD exec, and latches after any failure
+# read of the guest's USB sysfs through LXD's file API (GET only), and latches after any failure
 # (infra/lxd/README.md). Started by the timer only, never by udev. The unit
 # fails while a camera needs the Owner's attention or the latch is set, so it
 # shows in `systemctl --failed`. ServerSentinel and media-capture-agent get
@@ -21,8 +21,8 @@ ExecStart=/usr/bin/python3 -I -S /usr/local/lib/server-sentinel-usb-repass/usb_r
 # check, the backup, the remove, the add and the verification).
 TimeoutStartSec=1200
 # Reads /proc/<qemu pid>/fd (CAP_SYS_PTRACE) and sysfs; talks to the LXD unix
-# socket only (the guest check runs through LXD's own exec, so this process
-# needs nothing more for it). The only writable path is the state directory
+# socket only (the guest check is read through LXD's file API, so this
+# process needs nothing more for it). The only writable path is the state directory
 # (/var/lib/server-sentinel-usb-repass, 0700), written in auto mode only
 # (sightings, rate-cap times, device backups, latch, lock); the check mode
 # only reads it. No network, no other capability.
