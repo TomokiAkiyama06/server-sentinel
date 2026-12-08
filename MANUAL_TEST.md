@@ -3061,6 +3061,67 @@ serials, bus/device numbers and device names only in the private record.
   (no serial, vendor/product id, bus or device number);
 - [ ] removal as documented leaves every camera device in the instance.
 
+### Issue #301 / #405 guarded automatic re-pass, auto mode (pending, not executed)
+
+Procedure: `infra/lxd/README.md` ("Auto mode", "Clearing the latch",
+"Switching to auto mode"). Owner decision 2026-12-07 reverses the
+notify-only decision of 2026-11-16 with mandatory guards (two consecutive
+sightings, one host node, no live QEMU fd and at least one deleted one, QEMU
+age, a guest-side read of its USB sysfs through LXD's file API (GET only), one camera per run with
+verification, latch, rate cap, a backup before every remove; check mode the
+default). Mock-verified only (`tests/unit/test_lxd_usb_repass.py`,
+`AutoTests` / `LxdClientTests`: an in-memory LXD and a local unix-socket
+HTTP server standing in for LXD 5.21's instance PUT, operations and file
+API). Verified read-only on the real host on 2026-12-08: the file API read
+of the guest's USB sysfs (`guest_usb("ss-main")`, 0.24 s) listed both
+passed C960 with exactly the host's vendor, product and serial. Not
+verified on the real host: that the instance PUT of a hot-plugged device behaves as
+`lxc config device remove` / `add`. Changing devices on the production host
+needs the Owner; the loss of a camera is never provoked on it. Record
+serials, bus/device numbers and file names only in the private record.
+
+- [ ] update in check mode first (config unchanged, no `mode` key): the
+  journal of timer runs is the same as before (`usb_repass_held` per camera),
+  `/var/lib/server-sentinel-usb-repass` exists as `drwx------ root` and stays
+  empty, `sudo lxc operation list` shows no new operation, and no udev rule
+  exists (`ls /etc/udev/rules.d/ | grep usb-repass` prints nothing);
+- [ ] "Switching to auto mode" step 2 with both cameras passed: the guest
+  lists both cameras with the same vendor, product and serial as the host
+  (by eye; values in the private record only). If not, stop and record it in
+  Issue #301;
+- [ ] after the Owner's confirmation, `"mode": "auto"`: with both cameras
+  passed, timer runs print `usb_repass_held` only, `auto.json` (if written)
+  holds no sighting, no `latch.json` or `devices-*.json` appears, and the
+  instance's devices are unchanged (`sha256sum` of `lxc config device show`);
+- [ ] after a VM restart in auto mode: no run within 300 s of the QEMU start
+  judges, and no remove happens (the instance's devices unchanged); compare
+  with Issue #405 (19:56);
+- [ ] when a camera is really lost after a host re-enumeration (only when it
+  happens by itself): the first run prints `usb_repass_looks_unpassed` and
+  `usb_repass_auto_waiting`; about 5 minutes later the next run prints
+  `usb_repass_auto_removing`, `usb_repass_auto_adding` and
+  `usb_repass_repassed`, exactly one `devices-*.json` (0600) holds the device
+  list as `lxc config device show` printed it before, the device is back
+  with every key it had, `latch.json` does not exist, the guest lists the
+  camera, the source returns to `online` without a VM or service restart,
+  and the other camera stayed `usb_repass_held`. Record the times of the
+  `USB disconnect`, of both runs and of `online`;
+- [ ] if instead the run prints `usb_repass_auto_skipped reason=<word>`:
+  record the word; for `guest_has_camera` record whether the guest's
+  `v4l2-ctl --list-devices` lists the camera and whether it streams, and
+  re-pass by hand as in "Manual re-pass";
+- [ ] if the add fails (`usb_repass_auto_latch reason=add_failed`): no
+  further remove or add happens in later runs (`usb_repass_latched` each
+  run, the unit in `systemctl --failed`), "Clearing the latch" restores the
+  camera (with "Manual re-pass" step 4 if the add fails with `/dev/fdset`),
+  and after moving the latch away the next run is back to normal;
+- [ ] the journal lines of auto runs carry only fixed words, device labels,
+  reasons and counts (no serial, vendor/product id, bus or device number);
+  no auto run leaves a file under `/var/snap/lxd/common/lxd/logs/<vm>/`
+  (the guest check only reads);
+- [ ] back to `"mode": "check"`: no file in the state directory changes any
+  more (`sha256sum` before and after a run).
+
 ### Uninvited ordinary Tailnet member
 
 - [ ] if existing Tailnet policy makes the Main Server node visible/reachable, document that fact rather than claiming node invisibility;

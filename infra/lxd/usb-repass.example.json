@@ -1,1 +1,1 @@
-{"instance": "<vm>", "devices": ["cam1", "cam2"]}
+{"instance": "<vm>", "devices": ["cam1", "cam2"], "mode": "check"}
