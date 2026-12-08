@@ -111,12 +111,15 @@ VERIFY_GUEST_ATTEMPTS = 5
 # the settle and the second sample.
 CHECK_WORST_SECONDS = (LXD_WAIT_SECONDS + REQUEST_TIMEOUT_SECONDS + 2 * REQUEST_TIMEOUT_SECONDS
                        + SETTLE_SECONDS + STABLE_GAP_SECONDS)
-# One guest check: the exec request, its operation (the last poll starts just
-# before the limit), the output read and the two deletes of the output files.
-EXEC_WORST_SECONDS = (REQUEST_TIMEOUT_SECONDS + EXEC_LIMIT_SECONDS + REQUEST_TIMEOUT_SECONDS
+# An operation: its limit, then the last poll (started just before the
+# limit) and the read of the operation after an error body.
+OPERATION_WORST_EXTRA_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS
+# One guest check: the exec request, its operation, the output read (or, when
+# the wait failed, the operation read) and the two deletes of the output files.
+EXEC_WORST_SECONDS = (REQUEST_TIMEOUT_SECONDS + EXEC_LIMIT_SECONDS + OPERATION_WORST_EXTRA_SECONDS
                       + 3 * REQUEST_TIMEOUT_SECONDS)
 # One device update: the fresh GET, the PUT and its operation.
-PUT_WORST_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS + OPERATION_LIMIT_SECONDS + REQUEST_TIMEOUT_SECONDS
+PUT_WORST_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS + OPERATION_LIMIT_SECONDS + OPERATION_WORST_EXTRA_SECONDS
 VERIFY_WORST_SECONDS = VERIFY_SECONDS + VERIFY_GAP_SECONDS + EXEC_WORST_SECONDS
 # The guard's guest check, the backup read, the remove, the add, the check.
 AUTO_WORST_SECONDS = (EXEC_WORST_SECONDS + REQUEST_TIMEOUT_SECONDS + 2 * PUT_WORST_SECONDS
@@ -246,9 +249,26 @@ class Lxd:
             outcome = metadata.get("status") if isinstance(metadata, dict) else None
             if status == 200 and outcome == "Success":
                 return metadata
-            if status == 200 and outcome in ("Running", "Pending") and self.monotonic() < deadline:
+            if status != 200 or outcome is None:
+                # LXD 5.21 `operationWaitGet` sends 200 before it waits and,
+                # when its timeout passes (or the operation failed), writes an
+                # error body instead (PR #442 review): read the operation.
+                metadata = self.operation_metadata(operation)
+                outcome = metadata.get("status") if isinstance(metadata, dict) else None
+                if outcome == "Success":
+                    return metadata
+            if outcome in ("Running", "Pending") and self.monotonic() < deadline:
                 continue
             raise Failure("usb_repass_operation_failed")
+
+    def operation_metadata(self, operation):
+        """The operation's metadata without waiting, or None."""
+        try:
+            status, _, data = self.request("GET", operation)
+        except Failure:
+            return None
+        metadata = data.get("metadata") if status == 200 else None
+        return metadata if isinstance(metadata, dict) else None
 
     def _operation(self, status, data):
         operation = data.get("operation")
@@ -280,6 +300,10 @@ class Lxd:
         status, _, data = self.request("PUT", f"/1.0/instances/{name}", body, etag)
         if status == 200 and data.get("type") == "sync":
             return
+        if status == 412:
+            # The ETag no longer matches (LXD itself may have changed a
+            # `volatile.*` key): LXD changed nothing (PR #442 review).
+            raise NotSent("usb_repass_update_precondition_failed")
         operation = self._operation(status, data)
         if operation is None:
             raise Failure("usb_repass_update_refused")
@@ -293,16 +317,22 @@ class Lxd:
         operation = self._operation(status, data)
         if operation is None:
             raise Failure("usb_repass_guest_exec_refused")
-        metadata = self.wait_operation(operation, EXEC_LIMIT_SECONDS)
+        try:
+            metadata = self.wait_operation(operation, EXEC_LIMIT_SECONDS)
+        except Failure:
+            # The output may still be written (PR #442 review): find it from
+            # the operation and remove it, or say that it was kept.
+            metadata = self.operation_metadata(operation)
+            paths = self._output_paths(name, metadata)
+            if paths:
+                self._delete_outputs(paths)
+            else:
+                log("usb_repass_guest_output_unknown")
+            raise
         result = metadata.get("metadata")
         if not isinstance(result, dict):
             raise Failure("usb_repass_guest_exec_failed")
-        output = result.get("output")
-        prefix = f"/1.0/instances/{name}/logs/"
-        paths = output if isinstance(output, dict) else {}
-        paths = {key: path for key, path in paths.items()
-                 if isinstance(path, str) and path.startswith(prefix) and ".." not in path
-                 and "?" not in path}
+        paths = self._output_paths(name, metadata)
         try:
             if result.get("return") != 0 or "1" not in paths:
                 raise Failure("usb_repass_guest_exec_failed")
@@ -313,14 +343,27 @@ class Lxd:
         finally:
             # The output lists the guest's serials: removed from LXD's log
             # directory once read.
-            for path in paths.values():
-                try:
-                    status, _, _ = self.request("DELETE", path)
-                    kept = status != 200
-                except Failure:
-                    kept = True
-                if kept:
-                    log("usb_repass_guest_output_kept")
+            self._delete_outputs(paths)
+
+    @staticmethod
+    def _output_paths(name, metadata):
+        result = metadata.get("metadata") if isinstance(metadata, dict) else None
+        output = result.get("output") if isinstance(result, dict) else None
+        prefix = f"/1.0/instances/{name}/logs/"
+        paths = output if isinstance(output, dict) else {}
+        return {key: path for key, path in paths.items()
+                if isinstance(path, str) and path.startswith(prefix) and ".." not in path
+                and "?" not in path}
+
+    def _delete_outputs(self, paths):
+        for path in paths.values():
+            try:
+                status, _, _ = self.request("DELETE", path)
+                kept = status != 200
+            except Failure:
+                kept = True
+            if kept:
+                log("usb_repass_guest_output_kept")
 
 
 def parse_guest(content):
@@ -684,6 +727,15 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
     before anything was sent removes it too (nothing changed).
     """
     moment = now()
+
+    def fail(reason):
+        latch(directory, reason, name, moment)
+        # Sightings from before the latch never count after the Owner clears
+        # it (PR #442 review): two new consecutive sightings are needed.
+        state.observed = {}
+        state.save()
+        return False
+
     metadata = lxd.instance(instance)
     devices = metadata.get("devices") or {}
     if devices.get(name) != config:
@@ -710,8 +762,7 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
         return False
     except Failure as error:
         log(f"{error.args[0]} step=remove", name)
-        latch(directory, "remove_failed", name, moment)
-        return False
+        return fail("remove_failed")
     log("usb_repass_auto_adding", name)
     try:
         # The same configuration, every key it had (README "Manual re-pass").
@@ -720,11 +771,16 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
         # Never retried (Issue #405: QEMU then refuses every add until the VM
         # restarts); the Owner decides.
         log(f"{error.args[0]} step=add", name)
-        latch(directory, "add_failed", name, moment)
-        return False
-    if not verify(lxd, instance, key, pid, sleep, monotonic, sysfs, proc):
-        latch(directory, "verify_failed", name, moment)
-        return False
+        return fail("add_failed")
+    try:
+        verified = verify(lxd, instance, key, pid, sleep, monotonic, sysfs, proc)
+    except Failure as error:
+        # E.g. QEMU gone or sysfs unreadable: still a failed verification,
+        # not the `in_progress` of a run that died (PR #442 review).
+        log(error.args[0])
+        verified = False
+    if not verified:
+        return fail("verify_failed")
     try:
         os.unlink(os.path.join(directory, LATCH))
         _fsync_dir(directory)
@@ -786,8 +842,9 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
         return set()
     key = identity(devices[chosen])
     if not state.allowed(chosen, moment):
-        state.save()
         latch(directory, "rate_cap", chosen, moment)
+        state.observed = {}
+        state.save()
         return set()
     del state.observed[chosen]
     state.save()
@@ -826,6 +883,11 @@ def run(config_path, state_dir, check=False, lxd_factory=Lxd, sleep=time.sleep, 
     # Reported before anything that needs LXD (PR #419 review).
     for name in sorted(pending):
         log("usb_repass_pending_record", name)
+    if auto and (pending or None in attention):
+        # README: the 2026-11-08 records are cleared before the auto mode
+        # acts, so they never mix with its backups (PR #442 review).
+        log("usb_repass_auto_skipped reason=pending_records")
+        auto = False
     if latched(state_dir):
         # Reported in every mode and under --check; only the auto mode acts on it.
         log(LATCHED)

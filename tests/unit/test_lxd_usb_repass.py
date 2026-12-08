@@ -798,6 +798,35 @@ class AutoTests(unittest.TestCase):
         self.assertEqual([("remove", "cam2"), ("add", "cam2")], self.writes())
         self.assertIsNone(self.latch())
 
+    def test_a_failed_verification_read_latches_as_verify_failed(self):
+        # PR #442 review: not the `in_progress` of a run that died.
+        self.lxd.on_add = lambda: shutil.rmtree(self.host.proc / str(PID) / "fd")
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_qemu_unreadable", lines)
+        self.assertEqual("verify_failed", self.latch()["reason"])
+
+    def test_sightings_before_a_latch_never_count_after_it_is_cleared(self):
+        # PR #442 review: the Owner clears the latch; two new sightings needed.
+        # Both re-enumerated, so cam2's sighting is kept while cam1 is acted on.
+        for entry in os.listdir(self.host.proc / str(PID) / "fd"):
+            os.unlink(self.host.proc / str(PID) / "fd" / entry)
+        self.host.link("/dev/bus/usb/001/003 (deleted)")
+        self.host.link("/dev/bus/usb/009/002 (deleted)")
+        self.host.plug(SERIAL_2, 9, 5, entry="9-4")
+        self.lxd.failures["add"] = repass.Failure("usb_repass_operation_failed")
+        self.two_runs()
+        self.assertEqual("add_failed", self.latch()["reason"])
+        self.assertEqual({}, self.auto_state()["observed"])
+
+    def test_old_pending_records_keep_the_auto_mode_from_acting(self):
+        # README: the 2026-11-08 records are cleared first.
+        (self.state / "state.json").write_text(json.dumps({"pending": {"cam1": camera(SERIAL_1)}}))
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)
+        self.assertIn("usb_repass_auto_skipped reason=pending_records", lines)
+        self.assertEqual([], self.lxd.calls)
+
     def test_an_unreadable_auto_state_is_kept_and_nothing_is_acted_on(self):
         for content in (b"{not json", b'{"observed": [], "history": []}',
                         b'{"observed": {}, "history": [["cam1"]]}'):
@@ -892,8 +921,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             operation = server.operations.get(self.path.split("/")[3])
             if operation is None:
                 self._reply(404, {"error": "not found"})
+            elif server.wait_errors > 0:
+                # LXD 5.21: 200 first, then an error body when the wait's
+                # timeout passes or the operation failed.
+                server.wait_errors -= 1
+                if server.wait_errors == 0 and server.final_status:
+                    operation["status"] = server.final_status
+                self._reply(200, {"type": "error", "error": "context deadline exceeded",
+                                  "error_code": 500, "metadata": None})
             else:
                 self._reply(200, {"type": "sync", "metadata": operation})
+        elif self.path.startswith("/1.0/operations/") and self.path.split("/")[3] in server.operations:
+            self._reply(200, {"type": "sync", "metadata": server.operations[self.path.split("/")[3]]})
         elif self.path in server.logs:
             self._reply(200, server.logs[self.path], raw=True)
         else:
@@ -959,6 +998,8 @@ class LxdClientTests(unittest.TestCase):
                                 "expanded_devices": {"x": {}}}
         self.server.operations = {}
         self.server.operation_status = "Success"
+        self.server.wait_errors = 0
+        self.server.final_status = None
         self.server.logs = {}
         self.server.guest_output = f"dev\t1d6b\t0003\tx\ndev\t{VENDOR}\t{PRODUCT}\t{SERIAL_1}\nend\n".encode()
         self.server.exec_return = 0
@@ -989,6 +1030,52 @@ class LxdClientTests(unittest.TestCase):
         self.assertEqual({"GET"}, {seen[0] for seen in self.server.seen})
         self.assertEqual({"/1.0/instances/vm", "/1.0/instances/vm/state"},
                          {seen[1] for seen in self.server.seen})
+
+    def test_a_wait_that_times_out_with_an_error_body_keeps_waiting(self):
+        # PR #442 review: an operation longer than one poll is not a failure.
+        self.server.operation_status = "Running"
+        self.server.wait_errors = 2
+        self.server.final_status = "Success"
+        client = repass.Lxd(self.path)
+        config = camera(SERIAL_1, required="false")
+        client.put_devices("vm", lambda d: {k: v for k, v in d.items() if k != "cam1"},
+                           require=lambda d: d.get("cam1") == config)
+        reads = [seen[1] for seen in self.server.seen if seen[0] == "GET"
+                 and seen[1].startswith("/1.0/operations/") and "/wait" not in seen[1]]
+        self.assertEqual(2, len(reads))
+
+    def test_a_failed_operation_with_an_error_body_is_a_failure(self):
+        self.server.operation_status = "Failure"
+        self.server.wait_errors = 1
+        client = repass.Lxd(self.path)
+        with self.assertRaises(repass.Failure) as raised:
+            client.put_devices("vm", lambda d: d, require=lambda d: True)
+        self.assertNotIsInstance(raised.exception, repass.NotSent)
+
+    def test_a_refused_etag_is_not_sent(self):
+        # PR #442 review: 412 means LXD changed nothing.
+        client = repass.Lxd(self.path)
+        real = client.request
+
+        def stale(method, path, body=None, etag=None, raw=False):
+            return real(method, path, body, "etag-stale" if method == "PUT" else etag, raw)
+        client.request = stale
+        with self.assertRaises(repass.NotSent) as raised:
+            client.put_devices("vm", lambda d: d, require=lambda d: True)
+        self.assertEqual("usb_repass_update_precondition_failed", raised.exception.args[0])
+
+    def test_a_failed_exec_wait_still_deletes_the_output(self):
+        # PR #442 review: the output (guest serials) must not stay behind.
+        self.server.operation_status = "Failure"
+        self.server.wait_errors = 1
+        client = repass.Lxd(self.path)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(repass.Failure):
+            client.guest_usb("vm")
+        deletes = [seen[1] for seen in self.server.seen if seen[0] == "DELETE"]
+        self.assertEqual(2, len(deletes))
+        self.assertEqual({}, self.server.logs)
+        self.assertNotIn("usb_repass_guest_output", output.getvalue())
 
     def test_device_updates_are_puts_with_the_etag_of_a_fresh_get(self):
         client = repass.Lxd(self.path)
@@ -1093,7 +1180,10 @@ class PackagingTests(unittest.TestCase):
         # LXD writes: only the device update and the guest check.
         writes = self._functions_using(lambda n: isinstance(n, ast.Constant)
                                        and n.value in ("PUT", "POST", "DELETE", "PATCH"))
-        self.assertEqual({"put_devices", "guest_usb"}, writes)
+        self.assertEqual({"put_devices", "guest_usb", "_delete_outputs"}, writes)
+        deletes = self._functions_using(lambda n: isinstance(n, ast.Attribute)
+                                        and n.attr == "_delete_outputs")
+        self.assertEqual({"guest_usb"}, deletes)
         # Their callers: the auto mode only.
         updates = self._functions_using(lambda n: isinstance(n, ast.Attribute)
                                         and n.attr in ("put_devices", "guest_usb"))

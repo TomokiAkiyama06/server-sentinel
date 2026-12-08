@@ -33,8 +33,10 @@ udev rule).
 LXD 5.21 does not pass a camera that the host re-enumerated (`USB disconnect`
 and reconnect, even within a second and without anyone touching it) back to
 the running VM. QEMU keeps the old, deleted `/dev/bus/usb` node open and the
-guest keeps a device that delivers nothing, so the source stays `offline`
-(observed 2026-10-19).
+guest either keeps a device that delivers nothing (observed 2026-10-19) or
+loses the camera entirely (observed on every drop on 2026-12-07 and
+2026-12-08: the guest's `lsusb` listed only its root hubs and no
+`/dev/video*` was left); either way the source stays `offline`.
 
 `usb_repass.py` (Python standard library only) checks, for each LXD `usb`
 device named in its configuration:
@@ -106,7 +108,8 @@ changed and the run says why (`usb_repass_auto_waiting` or
 | no latch file (`latch.json`) in the state directory | `usb_repass_latched`: nothing acted on |
 | the camera is `looks_unpassed` (the check above: exactly one host node with its `vendorid` + `productid` + `serial`, unchanged across two samples, not held live by QEMU, QEMU older than 300 s) | not a candidate |
 | it was `looks_unpassed` in the **previous run too**, 60 s to 15 min earlier, with the same QEMU process and the same host node (remembered in `auto.json`); any run in between that judged differently, or could not judge, starts the count again | `usb_repass_auto_waiting` |
-| QEMU holds at least one fd on a **deleted** `/dev/bus/usb` node (the signature of the re-enumeration this repairs) | `reason=no_deleted_fd` |
+| no leftover pending record of the 2026-11-08 version, and its `state.json` readable ("Leftover pending records" below) | `reason=pending_records`: nothing acted on |
+| QEMU holds at least one fd on a **deleted** `/dev/bus/usb` node (the signature of the re-enumeration this repairs). This counts the whole QEMU process, not this camera: a deleted node cannot be mapped back to a camera, so another camera's leftover fd also satisfies it, and the guest check is what decides | `reason=no_deleted_fd` |
 | **guest check** (independent of the host signal): LXD exec runs a fixed shell script in the guest that lists the guest's USB sysfs; it must succeed, end with its end marker, list at least one device, and list **no** device with the camera's vendor, product and serial | `reason=guest_unreadable` / `reason=guest_has_camera` |
 | right after the guest check, the host node and QEMU's fds are unchanged | `reason=host_changed` |
 | rate cap: no re-pass of this camera in the last hour, fewer than 6 re-passes (all cameras) in the last 24 h | **latch** `reason=rate_cap` |
@@ -115,11 +118,13 @@ The guest check is the protection against the 2026-11-08 incident: there the
 host signal was wrong while the guest had both cameras, so the guest guard
 would have stopped it. A guest that still lists a camera that delivers
 nothing (seen once, 2026-10-19) is therefore also left to the manual
-procedure. The guest check needs the LXD agent in the VM (as `lxc exec`
+procedure; on 2026-12-07 and 2026-12-08 the guest had lost the camera on
+every drop, so the guard let the re-pass through. The guest check needs the LXD agent in the VM (as `lxc exec`
 does) and nothing in the guest besides `/bin/sh`; LXD writes the script's
 output (the guest's USB serials) to its log directory on the host, and the
-run deletes it after reading (`usb_repass_guest_output_kept` if that
-fails; it is root-only under `/var/snap/lxd/common/lxd/logs/<vm>/`).
+run deletes it after reading, also when the exec failed (found from the
+operation; `usb_repass_guest_output_kept` if a delete fails,
+`usb_repass_guest_output_unknown` if the operation no longer tells where it is; it is root-only under `/var/snap/lxd/common/lxd/logs/<vm>/`).
 
 The re-pass, in this order (each step durable before the next):
 
@@ -140,9 +145,14 @@ The re-pass, in this order (each step durable before the next):
    `usb_repass_repassed device=<camN>` is printed, and the run does not fail
    for that camera.
 
-A remove refused before anything was sent (the device changed, no ETag)
-removes the run's own `in_progress` latch again and changes nothing
-(`reason=remove_not_sent`). Any other failure from step 4 on leaves the
+A remove refused before anything changed (the device changed, no ETag, or
+LXD answered `412` because the ETag no longer matched) removes the run's own
+`in_progress` latch again and changes nothing (`reason=remove_not_sent`).
+An LXD operation longer than one wait (LXD 5.21 answers an expired wait
+with an error body after its `200`) is read again and waited for up to its
+limit; a failed read during the verification counts as `verify_failed`.
+Every latch also forgets the previous sightings, so after the Owner clears it
+two new consecutive sightings are needed. Any other failure from step 4 on leaves the
 latch with a reason: `remove_failed` (the remove's outcome is not known),
 `add_failed` (as on 2026-11-08: the device is very likely **missing** from
 the instance), `verify_failed`, or `in_progress` (the run died or timed
