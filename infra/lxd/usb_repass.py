@@ -311,6 +311,10 @@ class Lxd:
             # The ETag no longer matches (LXD itself may have changed a
             # `volatile.*` key): LXD changed nothing (PR #442 review).
             raise NotSent("usb_repass_update_precondition_failed")
+        if 400 <= status < 500:
+            # Refused outright (validation, permission): no operation was
+            # started and nothing changed (PR #442 review).
+            raise NotSent("usb_repass_update_refused")
         operation = self._operation(status, data)
         if operation is None:
             raise Failure("usb_repass_update_refused")
@@ -324,28 +328,26 @@ class Lxd:
         operation = self._operation(status, data)
         if operation is None:
             raise Failure("usb_repass_guest_exec_refused")
+        # LXD 5.21 opens `exec_<operation id>.stdout/.stderr` when the exec
+        # starts and names them so: whatever the operation reports (or fails
+        # to), these are deleted too, which unlinks them even while the exec
+        # still writes (PR #442 review).
+        uuid = operation.rsplit("/", 1)[1]
+        base = f"/1.0/instances/{name}/logs/exec-output/exec_{uuid}"
+        paths = {"1": f"{base}.stdout", "2": f"{base}.stderr"}
         try:
-            metadata = self.wait_operation(operation, EXEC_LIMIT_SECONDS)
-        except Failure:
-            # The output may still be written (PR #442 review): find it from
-            # the operation and remove it, or say that it was kept.
-            metadata = self.operation_metadata(operation)
-            paths = self._output_paths(name, metadata)
-            if not paths:
-                # LXD 5.21 opens `exec_<operation id>.stdout/.stderr` when the
-                # exec starts and names them so; deleting them now unlinks the
-                # files even while the exec still writes (PR #442 review).
-                uuid = operation.rsplit("/", 1)[1]
-                base = f"/1.0/instances/{name}/logs/exec-output/exec_{uuid}"
-                paths = {"1": f"{base}.stdout", "2": f"{base}.stderr"}
-            self._delete_outputs(paths)
-            raise
-        result = metadata.get("metadata")
-        if not isinstance(result, dict):
-            raise Failure("usb_repass_guest_exec_failed")
-        paths = self._output_paths(name, metadata)
-        try:
-            if result.get("return") != 0 or "1" not in paths:
+            try:
+                metadata = self.wait_operation(operation, EXEC_LIMIT_SECONDS)
+            except Failure:
+                # The output may still be written: also the paths the
+                # operation names, if it can still be read.
+                paths.update(self._output_paths(name, self.operation_metadata(operation)))
+                raise
+            result = metadata.get("metadata")
+            if not isinstance(result, dict):
+                raise Failure("usb_repass_guest_exec_failed")
+            paths.update(self._output_paths(name, metadata))
+            if result.get("return") != 0:
                 raise Failure("usb_repass_guest_exec_failed")
             status, _, content = self.request("GET", paths["1"], raw=True)
             if status != 200:
@@ -353,7 +355,7 @@ class Lxd:
             return parse_guest(content)
         finally:
             # The output lists the guest's serials: removed from LXD's log
-            # directory once read.
+            # directory once read (or once the exec failed).
             self._delete_outputs(paths)
 
     @staticmethod
@@ -669,8 +671,13 @@ class AutoState:
                 and CONSECUTIVE_MIN_SECONDS <= now - previous["at"] <= CONSECUTIVE_MAX_SECONDS)
 
     def allowed(self, name, now):
-        """Within the rate cap. A stamp in the future (the clock stepped back) counts as recent."""
-        self.history = [e for e in self.history if now - e[1] < DAY_SECONDS]
+        """Within the rate cap.
+
+        A stamp up to a day in the future (the clock stepped back) counts as
+        recent; one further ahead (written while the clock was far off) is
+        dropped, so it cannot cap the camera for ever (PR #442 review).
+        """
+        self.history = [e for e in self.history if abs(now - e[1]) < DAY_SECONDS]
         if len(self.history) >= MAX_PER_DAY:
             return False
         return not any(e[0] == name and now - e[1] < CAMERA_GAP_SECONDS for e in self.history)
@@ -781,15 +788,17 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
     except NotSent as error:
         log(f"{error.args[0]} step=remove", name)
         log("usb_repass_auto_skipped reason=remove_not_sent", name)
-        # Nothing changed: not a re-pass for the rate cap (PR #442 review).
-        if state.history and state.history[-1] == [name, moment]:
-            state.history.pop()
-            state.save()
         try:
             os.unlink(os.path.join(directory, LATCH))
             _fsync_dir(directory)
         except OSError:
             raise Failure("usb_repass_state_unwritable") from None
+        # Nothing changed: not a re-pass for the rate cap (PR #442 review).
+        # After the latch is gone, so a failed save cannot leave a false
+        # `in_progress`.
+        if state.history and state.history[-1] == [name, moment]:
+            state.history.pop()
+            state.save()
         return False
     except Failure as error:
         log(f"{error.args[0]} step=remove", name)
@@ -860,11 +869,16 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
     # The guest's listing must be comparable with the host's (PR #442
     # review): every camera the host sees passed must be in it with the same
     # vendor, product and serial, or a camera missing from it proves nothing.
-    for name in names:
-        if verdicts[name] == "held" and identity(devices[name]) not in guest:
-            for candidate in candidates:
-                log("usb_repass_auto_skipped reason=guest_inconsistent", candidate)
-            return set()
+    # Also when no camera is held (as on 2026-11-08): a guest device of a
+    # candidate's model whose serial matches no configured camera means the
+    # guest reports serials differently (empty, unreadable), so it is no proof.
+    configured = {identity(devices[name]) for name in names if name in devices} - {None}
+    models = {identity(devices[name])[:2] for name in candidates}
+    odd = any(entry[:2] in models and entry not in configured for entry in guest)
+    if odd or any(verdicts[name] == "held" and identity(devices[name]) not in guest for name in names):
+        for candidate in candidates:
+            log("usb_repass_auto_skipped reason=guest_inconsistent", candidate)
+        return set()
     # A camera-specific rejection moves on to the next candidate (PR #442
     # review), so one camera the guard keeps refusing cannot starve another;
     # still at most one re-pass per run.

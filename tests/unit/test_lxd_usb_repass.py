@@ -894,6 +894,26 @@ class AutoTests(unittest.TestCase):
         self.assertEqual([], self.auto_state()["history"])
         self.assertIsNone(self.latch())
 
+    def test_a_guest_serial_of_the_same_model_that_matches_nothing_proves_nothing(self):
+        # PR #442 review: no camera held (the 2026-11-08 shape) and the guest
+        # reports the cameras with an unreadable serial.
+        for entry in os.listdir(self.host.proc / str(PID) / "fd"):
+            os.unlink(self.host.proc / str(PID) / "fd" / entry)
+        self.host.link("/dev/bus/usb/001/003 (deleted)")
+        self.host.link("/dev/bus/usb/009/002 (deleted)")
+        self.host.plug(SERIAL_2, 9, 5, entry="9-4")
+        self.lxd.guest = {ROOT_HUB, (VENDOR, PRODUCT, "")}
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_auto_skipped reason=guest_inconsistent device=cam1", lines)
+        self.assertEqual([], self.writes())
+
+    def test_a_stamp_more_than_a_day_ahead_no_longer_caps(self):
+        # PR #442 review: written while the clock was far ahead.
+        far = self.wall[0] + 365 * 86400
+        (self.state / "auto.json").write_text(json.dumps({"observed": {}, "history": [["cam1", far]]}))
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_repassed device=cam1", lines)
+
     def test_an_unreadable_auto_state_is_kept_and_nothing_is_acted_on(self):
         for content in (b"{not json", b'{"observed": [], "history": []}',
                         b'{"observed": {}, "history": [["cam1"]]}'):
@@ -1184,6 +1204,30 @@ class LxdClientTests(unittest.TestCase):
         with contextlib.redirect_stdout(output), self.assertRaises(repass.Failure):
             client.guest_usb("vm")
         self.assertEqual(2, len([seen for seen in self.server.seen if seen[0] == "DELETE"]))
+        self.assertNotIn("usb_repass_guest_output_kept", output.getvalue())
+
+    def test_an_outright_refusal_of_an_update_is_not_sent(self):
+        # PR #442 review: a 4xx without an operation changed nothing.
+        client = repass.Lxd(self.path)
+        real = client.request
+
+        def refused(method, path, body=None, etag=None, raw=False):
+            if method == "PUT":
+                return 400, {}, {"type": "error", "error": "Invalid devices"}
+            return real(method, path, body, etag, raw)
+        client.request = refused
+        with self.assertRaises(repass.NotSent) as raised:
+            client.put_devices("vm", lambda d: d, require=lambda d: True)
+        self.assertEqual("usb_repass_update_refused", raised.exception.args[0])
+
+    def test_output_paths_the_operation_does_not_name_are_still_deleted(self):
+        # PR #442 review: an exec that finished without usable output paths.
+        self.server.exec_output_published = False
+        client = repass.Lxd(self.path)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(repass.Failure):
+            client.guest_usb("vm")
+        self.assertEqual({}, self.server.logs)
         self.assertNotIn("usb_repass_guest_output_kept", output.getvalue())
 
     def test_device_updates_are_puts_with_the_etag_of_a_fresh_get(self):

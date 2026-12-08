@@ -112,7 +112,7 @@ changed and the run says why (`usb_repass_auto_waiting` or
 | QEMU holds at least one fd on a **deleted** `/dev/bus/usb` node (the signature of the re-enumeration this repairs). This counts the whole QEMU process, not this camera: a deleted node cannot be mapped back to a camera, so another camera's leftover fd also satisfies it, and the guest check is what decides | `reason=no_deleted_fd` |
 | **guest check** (independent of the host signal): LXD exec runs a fixed shell script in the guest that lists the guest's USB sysfs; it must succeed, end with its end marker, list at least one device, and list **no** device with the camera's vendor, product and serial | `reason=guest_unreadable` / `reason=guest_has_camera` |
 | right after the guest check, the host node and QEMU's fds are unchanged | `reason=host_changed` |
-| the guest's listing is comparable: every camera the host judges `held` is in it with the same vendor, product and serial (otherwise a camera missing from it proves nothing) | `reason=guest_inconsistent`: nothing acted on |
+| the guest's listing is comparable: every camera the host judges `held` is in it with the same vendor, product and serial, and no guest device of a candidate's vendor and product has a serial that matches no configured camera (an empty or unreadable serial; this also covers the case with no camera held, as on 2026-11-08). Otherwise a camera missing from it proves nothing | `reason=guest_inconsistent`: nothing acted on |
 | rate cap, only for the one camera every guard above let through (a capped camera the guest still lists does not latch): no re-pass of this camera in the last hour, fewer than 6 re-passes (all cameras) in the last 24 h; a remove LXD refused before changing anything is not counted | **latch** `reason=rate_cap` |
 
 The guest check is the protection against the 2026-11-08 incident: there the
@@ -129,7 +129,7 @@ run deletes it after reading, also when the exec failed (found from the
 operation; when the exec has not finished, by the names LXD 5.21 gives them,
 `exec_<operation id>.stdout/.stderr`, which unlinks them even while the exec
 still writes; `usb_repass_guest_output_kept` if a delete fails (a `404`, a
-file never written, is not); it is root-only under `/var/snap/lxd/common/lxd/logs/<vm>/`).
+file never written, is not); it is root-only under `/var/snap/lxd/common/lxd/logs/<vm>/exec-output/`).
 
 The re-pass, in this order (each step durable before the next):
 
@@ -151,8 +151,9 @@ The re-pass, in this order (each step durable before the next):
    `usb_repass_repassed device=<camN>` is printed, and the run does not fail
    for that camera.
 
-A remove refused before anything changed (the device changed, no ETag, or
-LXD answered `412` because the ETag no longer matched) removes the run's own
+A remove refused before anything changed (the device changed, no ETag,
+LXD answered `412` because the ETag no longer matched, or any other `4xx`
+refusal without an operation) removes the run's own
 `in_progress` latch again and changes nothing (`reason=remove_not_sent`).
 An LXD operation longer than one wait (LXD 5.21 answers an expired wait
 with an error body after its `200`) is read again and waited for up to its
@@ -161,7 +162,7 @@ Every latch also forgets the previous sightings, so after the Owner clears it
 two new consecutive sightings are needed. Any other failure from step 4 on leaves the
 latch with a reason: `remove_failed` (the remove's outcome is not known),
 `add_not_sent` (LXD refused the add before it reached QEMU, for example a
-`412`; the device is **missing** from the instance; not retried either),
+`412` or another `4xx`; the device is **missing** from the instance; not retried either),
 `add_failed` (as on 2026-11-08: the device is very likely **missing** from
 the instance), `verify_failed`, or `in_progress` (the run died or timed
 out). A latched run prints `usb_repass_auto_latch reason=<word>` once, then
@@ -175,7 +176,8 @@ pid, host node, time; re-pass times), `latch.json`, `devices-*.json`, `lock`
 (one run at a time; a second prints `usb_repass_busy`). An `auto.json` that
 cannot be read is kept as it is and nothing is acted on
 (`usb_repass_auto_state_unreadable`). A clock stepped back counts against the
-rate cap (a re-pass time in the future counts as recent). The backups are
+rate cap (a re-pass time up to a day in the future counts as recent; one
+further ahead, written while the clock was far off, is dropped). The backups are
 not pruned; move old ones to `/root` by hand when the Owner decides.
 
 Manual runs: use `--check`. A run without it in auto mode counts as a timer
