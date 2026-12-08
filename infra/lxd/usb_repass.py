@@ -148,13 +148,18 @@ PUT_KEYS = ("architecture", "config", "devices", "ephemeral", "profiles", "state
 # (no PATH, no tool in the guest); a fixed text, no value is put into it.
 # The host matches the lines, so the serial never leaves the host's memory
 # except in the exec output file LXD writes, which is deleted after reading.
+# Interfaces (`1-1:1.0`) are not devices and are skipped; a device whose
+# vendor or product cannot be read (for example while the guest re-enumerates
+# it) prints `bad`, so the whole check fails closed (PR #442 review): it could
+# be the camera itself.
 GUEST_SCRIPT = (
     'for d in /sys/bus/usb/devices/*; do '
-    '[ -r "$d/idVendor" ] && [ -r "$d/idProduct" ] || continue; '
+    'case "${d##*/}" in *:*) continue;; esac; '
     'v=; p=; s=; '
-    'read -r v < "$d/idVendor"; read -r p < "$d/idProduct"; '
+    '[ -r "$d/idVendor" ] && read -r v < "$d/idVendor"; '
+    '[ -r "$d/idProduct" ] && read -r p < "$d/idProduct"; '
     '[ -r "$d/serial" ] && read -r s < "$d/serial"; '
-    '[ -n "$v" ] && [ -n "$p" ] || continue; '
+    'if [ -z "$v" ] || [ -z "$p" ]; then echo bad; continue; fi; '
     "printf 'dev\\t%s\\t%s\\t%s\\n' \"$v\" \"$p\" \"$s\"; "
     'done; echo end'
 )
@@ -335,18 +340,23 @@ class Lxd:
         uuid = operation.rsplit("/", 1)[1]
         base = f"/1.0/instances/{name}/logs/exec-output/exec_{uuid}"
         paths = {"1": f"{base}.stdout", "2": f"{base}.stderr"}
+        guessed = set(paths.values())
         try:
             try:
                 metadata = self.wait_operation(operation, EXEC_LIMIT_SECONDS)
             except Failure:
                 # The output may still be written: also the paths the
                 # operation names, if it can still be read.
-                paths.update(self._output_paths(name, self.operation_metadata(operation)))
+                reported = self._output_paths(name, self.operation_metadata(operation))
+                paths.update(reported)
+                guessed -= set(reported.values())
                 raise
             result = metadata.get("metadata")
             if not isinstance(result, dict):
                 raise Failure("usb_repass_guest_exec_failed")
-            paths.update(self._output_paths(name, metadata))
+            reported = self._output_paths(name, metadata)
+            paths.update(reported)
+            guessed -= set(reported.values())
             if result.get("return") != 0:
                 raise Failure("usb_repass_guest_exec_failed")
             status, _, content = self.request("GET", paths["1"], raw=True)
@@ -356,7 +366,7 @@ class Lxd:
         finally:
             # The output lists the guest's serials: removed from LXD's log
             # directory once read (or once the exec failed).
-            self._delete_outputs(paths)
+            self._delete_outputs(paths, guessed)
 
     @staticmethod
     def _output_paths(name, metadata):
@@ -368,16 +378,22 @@ class Lxd:
                 if isinstance(path, str) and path.startswith(prefix) and ".." not in path
                 and "?" not in path}
 
-    def _delete_outputs(self, paths):
-        for path in paths.values():
+    def _delete_outputs(self, paths, guessed=frozenset()):
+        for path in dict.fromkeys(paths.values()):
             try:
                 status, _, _ = self.request("DELETE", path)
-                # 404: never written (the exec did not start) or already gone.
+                # 404 on a path LXD reported: already gone. On a guessed path
+                # it may also mean the guess is wrong and the real file is
+                # elsewhere, so it is reported (PR #442 review) while no
+                # reported path proves where the output went.
                 kept = status not in (200, 404)
+                maybe = status == 404 and path in guessed and len(guessed) == len(dict.fromkeys(paths.values()))
             except Failure:
-                kept = True
+                kept, maybe = True, False
             if kept:
                 log("usb_repass_guest_output_kept")
+            elif maybe:
+                log("usb_repass_guest_output_maybe_kept")
 
 
 def parse_guest(content):
@@ -394,6 +410,8 @@ def parse_guest(content):
         raise Failure("usb_repass_guest_output_invalid")
     found = set()
     for line in lines[:-1]:
+        if line == "bad":
+            raise Failure("usb_repass_guest_device_unreadable")
         fields = line.split("\t")
         if (len(fields) != 4 or fields[0] != "dev" or not HEX4.match(fields[1])
                 or not HEX4.match(fields[2])):
@@ -662,13 +680,18 @@ class AutoState:
                           {"observed": self.observed, "history": self.history})
             self.saved = self.snapshot()
 
-    def consecutive(self, name, pid, start, node, now):
+    def consecutive(self, name, pid, start, node, elapsed):
         # The QEMU start time too: after a host reboot a new QEMU may get the
-        # same pid (PR #442 review).
+        # same pid (PR #442 review). The window is measured on the monotonic
+        # clock (`mono`), so a stepped wall clock cannot join two sightings
+        # that were not consecutive (PR #442 review); the same QEMU start
+        # time means the same boot, where that clock is comparable.
         previous = self.observed.get(name)
+        mono = previous.get("mono") if previous is not None else None
         return (previous is not None and previous["pid"] == pid and start is not None
                 and previous.get("start") == start and previous["node"] == node
-                and CONSECUTIVE_MIN_SECONDS <= now - previous["at"] <= CONSECUTIVE_MAX_SECONDS)
+                and isinstance(mono, (int, float))
+                and CONSECUTIVE_MIN_SECONDS <= elapsed - mono <= CONSECUTIVE_MAX_SECONDS)
 
     def allowed(self, name, now):
         """Within the rate cap.
@@ -778,25 +801,33 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(moment))
     write_private(directory, f"{BACKUP_PREFIX}{stamp}-{name}.json",
                   {"instance": instance, "devices": devices}, exclusive=True)
+    # The latch before the stamp (PR #442 review): a failed latch write
+    # leaves no rate-cap stamp for a re-pass that never started.
+    latch(directory, "in_progress", name, moment)
     state.history.append([name, moment])
     state.save()
-    latch(directory, "in_progress", name, moment)
     log("usb_repass_auto_removing", name)
     try:
         lxd.put_devices(instance, lambda d: {k: v for k, v in d.items() if k != name},
                         require=lambda d: d.get(name) == config)
     except NotSent as error:
         log(f"{error.args[0]} step=remove", name)
+        if error.args[0] == "usb_repass_update_refused":
+            # LXD refused the body outright: it will refuse it again, so the
+            # Owner looks (nothing changed) instead of a retry every run.
+            return fail("remove_refused")
         log("usb_repass_auto_skipped reason=remove_not_sent", name)
         try:
             os.unlink(os.path.join(directory, LATCH))
             _fsync_dir(directory)
         except OSError:
             raise Failure("usb_repass_state_unwritable") from None
-        # Nothing changed: not a re-pass for the rate cap (PR #442 review).
-        # After the latch is gone, so a failed save cannot leave a false
-        # `in_progress`.
-        if state.history and state.history[-1] == [name, moment]:
+        # The attempt keeps its rate-cap stamp (PR #442 review), so a refusal
+        # that repeats (a `412` every time) is bounded by the cap and then
+        # latches; only a device that changed before anything was sent does
+        # not count. After the latch is gone, so a failed save cannot leave
+        # a false `in_progress`.
+        if error.args[0] == "usb_repass_changed" and state.history and state.history[-1] == [name, moment]:
             state.history.pop()
             state.save()
         return False
@@ -847,8 +878,9 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
             continue
         key = identity(devices[name])
         node = second[key][0]
-        observed[name] = {"pid": pid, "start": start, "node": node, "at": moment}
-        if not state.consecutive(name, pid, start, node, moment):
+        elapsed = monotonic()
+        observed[name] = {"pid": pid, "start": start, "node": node, "at": moment, "mono": elapsed}
+        if not state.consecutive(name, pid, start, node, elapsed):
             log("usb_repass_auto_waiting", name)
         elif deleted < 1:
             # The re-enumeration this repairs leaves QEMU on a deleted node.

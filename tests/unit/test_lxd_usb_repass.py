@@ -887,12 +887,22 @@ class AutoTests(unittest.TestCase):
         self.assertIn("usb_repass_auto_skipped reason=guest_has_camera device=cam1", lines)
         self.assertIsNone(self.latch())
 
-    def test_a_remove_that_was_not_sent_does_not_count_against_the_cap(self):
-        # PR #442 review: LXD changed nothing.
+    def test_a_repeated_412_is_bounded_by_the_cap_and_a_refusal_latches(self):
+        # PR #442 review: a refusal that repeats must not retry for ever.
         self.lxd.failures["remove"] = repass.NotSent("usb_repass_update_precondition_failed")
         self.two_runs()
-        self.assertEqual([], self.auto_state()["history"])
+        self.assertEqual(["cam1"], [e[0] for e in self.auto_state()["history"]])
         self.assertIsNone(self.latch())
+        self.advance()
+        self.run_once()
+        self.advance()
+        _, lines = self.run_once()
+        self.assertIn("usb_repass_auto_latch reason=rate_cap device=cam1", lines)
+        # A 4xx refusal latches at once (nothing changed).
+        self.setUp()
+        self.lxd.failures["remove"] = repass.NotSent("usb_repass_update_refused")
+        _, (code, lines) = self.two_runs()
+        self.assertEqual("remove_refused", self.latch()["reason"])
 
     def test_a_guest_serial_of_the_same_model_that_matches_nothing_proves_nothing(self):
         # PR #442 review: no camera held (the 2026-11-08 shape) and the guest
@@ -913,6 +923,30 @@ class AutoTests(unittest.TestCase):
         (self.state / "auto.json").write_text(json.dumps({"observed": {}, "history": [["cam1", far]]}))
         _, (code, lines) = self.two_runs()
         self.assertIn("usb_repass_repassed device=cam1", lines)
+
+    def test_a_stepped_wall_clock_cannot_join_sightings_that_were_not_consecutive(self):
+        # PR #442 review: 10 minutes pass (a skipped run), the wall clock is
+        # stepped back 6 minutes; the monotonic clock decides.
+        self.run_once()
+        self.clock[0] += 600
+        self.wall[0] += 240
+        _, lines = self.run_once()
+        self.assertIn("usb_repass_auto_waiting device=cam1", lines)
+        self.assertEqual([], self.lxd.calls)
+
+    def test_a_latch_write_that_fails_leaves_no_rate_cap_stamp(self):
+        # PR #442 review: the latch is written before the stamp.
+        original = repass.latch
+
+        def failing(directory, reason, name, now):
+            if reason == "in_progress":
+                raise repass.Failure("usb_repass_state_unwritable")
+            return original(directory, reason, name, now)
+        repass.latch = failing
+        self.addCleanup(setattr, repass, "latch", original)
+        self.two_runs()
+        self.assertEqual([], self.auto_state()["history"])
+        self.assertEqual([], self.writes())
 
     def test_an_unreadable_auto_state_is_kept_and_nothing_is_acted_on(self):
         for content in (b"{not json", b'{"observed": [], "history": []}',
@@ -953,6 +987,12 @@ class AutoTests(unittest.TestCase):
 
 
 class GuestOutputTests(unittest.TestCase):
+    def test_a_guest_device_that_cannot_be_read_fails_the_whole_check(self):
+        # PR #442 review: it could be the camera itself.
+        with self.assertRaises(repass.Failure) as raised:
+            repass.parse_guest(b"dev\t1d6b\t0003\t\nbad\nend\n")
+        self.assertEqual("usb_repass_guest_device_unreadable", raised.exception.args[0])
+
     def test_the_guest_script_output_is_parsed_strictly(self):
         good = f"dev\t1d6b\t0003\t0000:00:1d.0\ndev\t{VENDOR}\t{PRODUCT.upper()}\t{SERIAL_1}\nend\n"
         self.assertEqual({ROOT_HUB, (VENDOR, PRODUCT, SERIAL_1)}, repass.parse_guest(good.encode()))
@@ -1205,6 +1245,8 @@ class LxdClientTests(unittest.TestCase):
             client.guest_usb("vm")
         self.assertEqual(2, len([seen for seen in self.server.seen if seen[0] == "DELETE"]))
         self.assertNotIn("usb_repass_guest_output_kept", output.getvalue())
+        # Only guessed paths, both 404: the guess may be wrong, so it is said.
+        self.assertIn("usb_repass_guest_output_maybe_kept", output.getvalue())
 
     def test_an_outright_refusal_of_an_update_is_not_sent(self):
         # PR #442 review: a 4xx without an operation changed nothing.

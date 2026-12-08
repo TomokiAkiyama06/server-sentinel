@@ -107,13 +107,13 @@ changed and the run says why (`usb_repass_auto_waiting` or
 | --- | --- |
 | no latch file (`latch.json`) in the state directory | `usb_repass_latched`: nothing acted on |
 | the camera is `looks_unpassed` (the check above: exactly one host node with its `vendorid` + `productid` + `serial`, unchanged across two samples, not held live by QEMU, QEMU older than 300 s) | not a candidate |
-| it was `looks_unpassed` in the **previous run too**, 60 s to 7.5 min earlier (1.5 timer intervals), with the same QEMU process (pid **and** start time, so a new QEMU after a host reboot never counts) and the same host node (remembered in `auto.json`); a timer run in between that recorded no sighting (check mode, a latched run, a run blocked by pending records or a busy lock, a host reboot) leaves a gap too long to count, and a run that judged differently replaces the sighting, so the count starts again. A manual `--check` run records nothing and does not break the count | `usb_repass_auto_waiting` |
+| it was `looks_unpassed` in the **previous run too**, 60 s to 7.5 min earlier on the monotonic clock (1.5 timer intervals; a stepped wall clock does not count), with the same QEMU process (pid **and** start time, so a new QEMU after a host reboot never counts) and the same host node (remembered in `auto.json`); a timer run in between that recorded no sighting (check mode, a latched run, a run blocked by pending records or a busy lock, a host reboot) leaves a gap too long to count, and a run that judged differently replaces the sighting, so the count starts again. A manual `--check` run records nothing and does not break the count | `usb_repass_auto_waiting` |
 | no leftover pending record of the 2026-11-08 version, and its `state.json` readable ("Leftover pending records" below) | `reason=pending_records`: nothing acted on |
 | QEMU holds at least one fd on a **deleted** `/dev/bus/usb` node (the signature of the re-enumeration this repairs). This counts the whole QEMU process, not this camera: a deleted node cannot be mapped back to a camera, so another camera's leftover fd also satisfies it, and the guest check is what decides | `reason=no_deleted_fd` |
-| **guest check** (independent of the host signal): LXD exec runs a fixed shell script in the guest that lists the guest's USB sysfs; it must succeed, end with its end marker, list at least one device, and list **no** device with the camera's vendor, product and serial | `reason=guest_unreadable` / `reason=guest_has_camera` |
+| **guest check** (independent of the host signal): LXD exec runs a fixed shell script in the guest that lists the guest's USB sysfs; it must succeed, end with its end marker, list at least one device, print no `bad` line (a device, not an interface, whose vendor or product cannot be read, for example while the guest re-enumerates it), and list **no** device with the camera's vendor, product and serial | `reason=guest_unreadable` / `reason=guest_has_camera` |
 | right after the guest check, the host node and QEMU's fds are unchanged | `reason=host_changed` |
 | the guest's listing is comparable: every camera the host judges `held` is in it with the same vendor, product and serial, and no guest device of a candidate's vendor and product has a serial that matches no configured camera (an empty or unreadable serial; this also covers the case with no camera held, as on 2026-11-08). Otherwise a camera missing from it proves nothing | `reason=guest_inconsistent`: nothing acted on |
-| rate cap, only for the one camera every guard above let through (a capped camera the guest still lists does not latch): no re-pass of this camera in the last hour, fewer than 6 re-passes (all cameras) in the last 24 h; a remove LXD refused before changing anything is not counted | **latch** `reason=rate_cap` |
+| rate cap, only for the one camera every guard above let through (a capped camera the guest still lists does not latch): no re-pass of this camera in the last hour, fewer than 6 re-passes (all cameras) in the last 24 h; a remove refused before anything was sent still counts (so a refusal that repeats, a `412` every run, ends in this latch instead of a retry every run), except a device that changed before the PUT | **latch** `reason=rate_cap` |
 
 The guest check is the protection against the 2026-11-08 incident: there the
 host signal was wrong while the guest had both cameras, so the guest guard
@@ -121,15 +121,19 @@ would have stopped it. A guest that still lists a camera that delivers
 nothing (seen once, 2026-10-19) is therefore also left to the manual
 procedure. The guest output is parsed strictly on purpose: a line that
 cannot be read could be the camera itself, so skipping it would let the
-guard pass; any such line makes the check `guest_unreadable`. On 2026-12-07 and 2026-12-08 the guest had lost the camera on
+guard pass; any such line makes the check `guest_unreadable`. On the real VM
+(2026-12-08, read-only exec of the script) the guest listed both C960 with
+exactly the vendor, product and serial the host reads, and no `bad` line. On 2026-12-07 and 2026-12-08 the guest had lost the camera on
 every drop, so the guard let the re-pass through. The guest check needs the LXD agent in the VM (as `lxc exec`
 does) and nothing in the guest besides `/bin/sh`; LXD writes the script's
 output (the guest's USB serials) to its log directory on the host, and the
 run deletes it after reading, also when the exec failed (found from the
 operation; when the exec has not finished, by the names LXD 5.21 gives them,
 `exec_<operation id>.stdout/.stderr`, which unlinks them even while the exec
-still writes; `usb_repass_guest_output_kept` if a delete fails (a `404`, a
-file never written, is not); it is root-only under `/var/snap/lxd/common/lxd/logs/<vm>/exec-output/`).
+still writes; `usb_repass_guest_output_kept` if a delete fails (a `404` on a
+path LXD reported is not); `usb_repass_guest_output_maybe_kept` when only the
+guessed names were known and both answered `404` (never written, or the
+real files are elsewhere: look in that directory); it is root-only under `/var/snap/lxd/common/lxd/logs/<vm>/exec-output/`).
 
 The re-pass, in this order (each step durable before the next):
 
@@ -151,10 +155,12 @@ The re-pass, in this order (each step durable before the next):
    `usb_repass_repassed device=<camN>` is printed, and the run does not fail
    for that camera.
 
-A remove refused before anything changed (the device changed, no ETag,
-LXD answered `412` because the ETag no longer matched, or any other `4xx`
-refusal without an operation) removes the run's own
+A remove refused before anything changed (the device changed, no ETag, or
+LXD answered `412` because the ETag no longer matched) removes the run's own
 `in_progress` latch again and changes nothing (`reason=remove_not_sent`).
+Any other `4xx` refusal without an operation (LXD refuses the body itself,
+and will again) latches `remove_refused`: nothing changed, the device is
+still there.
 An LXD operation longer than one wait (LXD 5.21 answers an expired wait
 with an error body after its `200`) is read again and waited for up to its
 limit; a failed read during the verification counts as `verify_failed`.
@@ -205,7 +211,9 @@ loop and never by a script.
    If the device is missing, add it as saved, with every key except `type`
    ("Manual re-pass" step 2, only the `add` line); if that `add` fails with
    `/dev/fdset`, follow "Manual re-pass" step 4 (stop the VM, add, start;
-   needs the Owner's approval). For `verify_failed` and `rate_cap`, verify the
+   needs the Owner's approval). For `remove_refused` the device is still
+   there and nothing changed: read the refusal in the LXD log
+   (`sudo snap logs lxd -n 50`) before clearing. For `verify_failed` and `rate_cap`, verify the
    camera as in "Manual re-pass" step 1 / step 3 and find out why it keeps
    re-enumerating (cable, hub, power) before re-enabling.
 3. Check that the cameras are back (`--check` prints `usb_repass_held` for
