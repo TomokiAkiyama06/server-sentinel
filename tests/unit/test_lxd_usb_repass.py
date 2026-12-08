@@ -780,6 +780,24 @@ class AutoTests(unittest.TestCase):
         self.assertIn("usb_repass_repassed device=cam2", lines)
         self.assertEqual(2, len(self.backups()))
 
+    def test_a_guest_rejection_of_one_camera_moves_on_to_the_next(self):
+        # PR #442 review: both re-enumerated, the guest keeps a stale cam1, so
+        # the guard refuses cam1 every run; cam2 must not starve behind it.
+        for entry in os.listdir(self.host.proc / str(PID) / "fd"):
+            os.unlink(self.host.proc / str(PID) / "fd" / entry)
+        self.host.link("/dev/bus/usb/001/003 (deleted)")
+        self.host.link("/dev/bus/usb/009/002 (deleted)")
+        self.host.plug(SERIAL_2, 9, 5, entry="9-4")
+        self.lxd.on_add = lambda: self.host.hold(SERIAL_2)
+        original = self.lxd.guest_usb
+        self.lxd.guest_usb = lambda name: original(name) | {(VENDOR, PRODUCT, SERIAL_1)}
+        _, (code, lines) = self.two_runs()
+        self.assertEqual(1, code)  # cam1 still needs the Owner
+        self.assertIn("usb_repass_auto_skipped reason=guest_has_camera device=cam1", lines)
+        self.assertIn("usb_repass_repassed device=cam2", lines)
+        self.assertEqual([("remove", "cam2"), ("add", "cam2")], self.writes())
+        self.assertIsNone(self.latch())
+
     def test_an_unreadable_auto_state_is_kept_and_nothing_is_acted_on(self):
         for content in (b"{not json", b'{"observed": [], "history": []}',
                         b'{"observed": {}, "history": [["cam1"]]}'):

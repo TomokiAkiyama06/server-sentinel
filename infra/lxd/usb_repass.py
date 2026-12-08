@@ -739,43 +739,52 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
     """Act on at most one camera; the labels re-passed and verified (zero or one)."""
     moment = now()
     observed = {}
-    chosen = None
+    candidates = []
     for name in names:
         if verdicts[name] != "needs_repass":
             continue
         key = identity(devices[name])
         node = second[key][0]
         observed[name] = {"pid": pid, "node": node, "at": moment}
-        if chosen is not None:
-            continue
         if not state.consecutive(name, pid, node, moment):
             log("usb_repass_auto_waiting", name)
         elif deleted < 1:
             # The re-enumeration this repairs leaves QEMU on a deleted node.
             log("usb_repass_auto_skipped reason=no_deleted_fd", name)
         else:
-            chosen = name
+            candidates.append(name)
     state.observed = observed
     state.save()
-    if chosen is None:
+    if not candidates:
         return set()
-    key = identity(devices[chosen])
-    node = observed[chosen]["node"]
     try:
         guest = lxd.guest_usb(instance)
     except Failure as error:
         log(error.args[0])
-        log("usb_repass_auto_skipped reason=guest_unreadable", chosen)
+        for name in candidates:
+            log("usb_repass_auto_skipped reason=guest_unreadable", name)
         return set()
-    if key in guest:
-        # Issue #405: the guest has the camera, so the host-side signal is
-        # wrong or the guest keeps a stale device; either way, by hand.
-        log("usb_repass_auto_skipped reason=guest_has_camera", chosen)
+    # A camera-specific rejection moves on to the next candidate (PR #442
+    # review), so one camera the guard keeps refusing cannot starve another;
+    # still at most one re-pass per run.
+    chosen = None
+    for name in candidates:
+        key = identity(devices[name])
+        node = observed[name]["node"]
+        if key in guest:
+            # Issue #405: the guest has the camera, so the host-side signal is
+            # wrong or the guest keeps a stale device; either way, by hand.
+            log("usb_repass_auto_skipped reason=guest_has_camera", name)
+            continue
+        held, still_deleted = usb_fds(pid, proc)
+        if host_nodes(sysfs).get(key, []) != [node] or node in held or still_deleted < 1:
+            log("usb_repass_auto_skipped reason=host_changed", name)
+            continue
+        chosen = name
+        break
+    if chosen is None:
         return set()
-    held, deleted = usb_fds(pid, proc)
-    if host_nodes(sysfs).get(key, []) != [node] or node in held or deleted < 1:
-        log("usb_repass_auto_skipped reason=host_changed", chosen)
-        return set()
+    key = identity(devices[chosen])
     if not state.allowed(chosen, moment):
         state.save()
         latch(directory, "rate_cap", chosen, moment)
