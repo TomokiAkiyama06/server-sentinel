@@ -132,8 +132,9 @@ GUEST_WORST_SECONDS = GUEST_LIMIT_SECONDS + REQUEST_TIMEOUT_SECONDS
 # One device update: the fresh GET, the PUT and its operation.
 PUT_WORST_SECONDS = 2 * REQUEST_TIMEOUT_SECONDS + OPERATION_LIMIT_SECONDS + OPERATION_WORST_EXTRA_SECONDS
 VERIFY_WORST_SECONDS = VERIFY_SECONDS + VERIFY_GAP_SECONDS + GUEST_WORST_SECONDS
-# The guard's guest check, the backup read, the remove, the add, the check.
-AUTO_WORST_SECONDS = (GUEST_WORST_SECONDS + REQUEST_TIMEOUT_SECONDS + 2 * PUT_WORST_SECONDS
+# The guard's guest check, the backup read, the remove, the add (and its one
+# retry after a refusal before it was sent), the check.
+AUTO_WORST_SECONDS = (GUEST_WORST_SECONDS + REQUEST_TIMEOUT_SECONDS + 3 * PUT_WORST_SECONDS
                       + VERIFY_WORST_SECONDS)
 RUN_WORST_SECONDS = CHECK_WORST_SECONDS + AUTO_WORST_SECONDS
 # The unit's TimeoutStartSec leaves a margin above it for the interpreter
@@ -200,7 +201,17 @@ class Lxd:
                 headers["If-Match"] = etag
             connection.request(method, url, body=payload, headers=headers)
             response = connection.getresponse()
-            content = response.read(1 << 20)
+            # The socket timeout bounds each recv only: a total bound for the
+            # body too (PR #442 review), read in chunks up to 1 MiB.
+            deadline = self.monotonic() + REQUEST_TIMEOUT_SECONDS
+            content = b""
+            while len(content) < (1 << 20):
+                chunk = response.read(min(1 << 16, (1 << 20) - len(content)))
+                if not chunk:
+                    break
+                content += chunk
+                if self.monotonic() > deadline:
+                    raise Failure("usb_repass_lxd_unreachable")
             status, tag = response.status, response.getheader("ETag")
             data = content if raw else json.loads(content or b"{}")
         except (OSError, ValueError, http.client.HTTPException):
@@ -722,8 +733,12 @@ def latch(directory, reason, name, now):
 def newest_backup(directory, name):
     """The newest backup of `name`'s configuration, or None (also when unreadable)."""
     try:
+        # `devices-<16-character UTC stamp>-<label>.json`, the label exact (a
+        # label may hold `-`, so a suffix match could find another camera).
+        size = len(BACKUP_PREFIX) + 16
         names = sorted(n for n in os.listdir(directory)
-                       if n.startswith(BACKUP_PREFIX) and n.endswith(f"-{name}.json"))
+                       if n.startswith(BACKUP_PREFIX) and n[size:size + 1] == "-"
+                       and n[size + 1:] == f"{name}.json")
         if not names:
             return None
         with open(os.path.join(directory, names[-1]), "rb") as handle:
@@ -794,7 +809,10 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
         log(f"{error.args[0]} step=remove", name)
         if error.args[0] == "usb_repass_update_refused":
             # LXD refused the body outright: it will refuse it again, so the
-            # Owner looks (nothing changed) instead of a retry every run.
+            # Owner looks (nothing changed) instead of a retry every run. Not
+            # a re-pass for the rate cap either (PR #442 review).
+            if state.history and state.history[-1] == [name, moment]:
+                state.history.pop()
             return fail("remove_refused")
         log("usb_repass_auto_skipped reason=remove_not_sent", name)
         try:
@@ -818,10 +836,16 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
     log("usb_repass_auto_adding", name)
     try:
         # The same configuration, every key it had (README "Manual re-pass").
-        lxd.put_devices(instance, lambda d: {**d, name: config}, require=lambda d: name not in d)
+        try:
+            lxd.put_devices(instance, lambda d: {**d, name: config}, require=lambda d: name not in d)
+        except NotSent as error:
+            # LXD never got the add (a `412`, or the fresh GET failed), so
+            # QEMU's refusal of 2026-11-08 cannot be behind it: one more try
+            # with a fresh GET (PR #442 review). A plain Failure is never
+            # retried.
+            log(f"{error.args[0]} step=add", name)
+            lxd.put_devices(instance, lambda d: {**d, name: config}, require=lambda d: name not in d)
     except NotSent as error:
-        # Not QEMU's refusal of 2026-11-08: LXD never got the add. Still not
-        # retried; its own reason tells the Owner (PR #442 review).
         log(f"{error.args[0]} step=add", name)
         return fail("add_not_sent")
     except Failure as error:

@@ -444,6 +444,8 @@ class WritableLxd(FakeLxd):
         if self.before_put:
             self.before_put(kind)
         failure = self.failures.get(kind)
+        if isinstance(failure, list):
+            failure = failure.pop(0) if failure else None
         if failure is not None:
             raise failure
         self.devices = new
@@ -868,7 +870,9 @@ class AutoTests(unittest.TestCase):
         # PR #442 review: not the QEMU refusal of 2026-11-08.
         self.lxd.failures["add"] = repass.NotSent("usb_repass_update_precondition_failed")
         _, (code, lines) = self.two_runs()
+        # Refused twice (the one retry too).
         self.assertEqual("add_not_sent", self.latch()["reason"])
+        self.assertEqual([("remove", "cam1"), ("add", "cam1"), ("add", "cam1")], self.writes())
 
     def test_a_guest_listing_that_misses_a_held_camera_proves_nothing(self):
         # PR #442 review: the guest must list the camera the host sees passed
@@ -949,6 +953,28 @@ class AutoTests(unittest.TestCase):
         self.two_runs()
         self.assertEqual([], self.auto_state()["history"])
         self.assertEqual([], self.writes())
+
+    def test_an_add_refused_before_it_was_sent_is_tried_once_more(self):
+        # PR #442 review: nothing reached QEMU, so one retry is safe.
+        self.lxd.failures["add"] = [repass.NotSent("usb_repass_update_precondition_failed")]
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_repassed device=cam1", lines)
+        self.assertEqual([("remove", "cam1"), ("add", "cam1"), ("add", "cam1")], self.writes())
+
+    def test_a_refused_remove_does_not_count_against_the_cap(self):
+        # PR #442 review: nothing changed.
+        self.lxd.failures["remove"] = repass.NotSent("usb_repass_update_refused")
+        self.two_runs()
+        self.assertEqual("remove_refused", self.latch()["reason"])
+        self.assertEqual([], self.auto_state()["history"])
+
+    def test_another_cameras_backup_with_a_longer_label_is_not_taken_for_this_one(self):
+        # PR #442 review: labels may hold `-`.
+        devices = {"cam1": self.cam1}
+        name = f"{repass.BACKUP_PREFIX}20260101T000000Z-x-cam1.json"
+        (self.state / name).write_text(json.dumps({"instance": "vm", "devices": devices}))
+        self.assertIsNone(repass.newest_backup(str(self.state), "cam1"))
+        self.assertIsNotNone(repass.newest_backup(str(self.state), "x-cam1"))
 
     def test_an_unreadable_auto_state_is_kept_and_nothing_is_acted_on(self):
         for content in (b"{not json", b'{"observed": [], "history": []}',
@@ -1256,6 +1282,14 @@ class LxdClientTests(unittest.TestCase):
             client.put_devices("vm", lambda d: d, require=lambda d: True)
         self.assertTrue(sleeps)
         self.assertLessEqual(len(sleeps), repass.OPERATION_LIMIT_SECONDS + 1)
+
+    def test_a_body_that_trickles_past_the_request_bound_is_a_failure(self):
+        # PR #442 review: the socket timeout bounds each recv only.
+        times = iter(range(0, 10 ** 6, 40))
+        client = repass.Lxd(self.path, monotonic=lambda: next(times))
+        with self.assertRaises(repass.Failure) as raised:
+            client.request("GET", "/1.0/instances/vm")
+        self.assertEqual("usb_repass_lxd_unreachable", raised.exception.args[0])
 
     def test_device_updates_are_puts_with_the_etag_of_a_fresh_get(self):
         client = repass.Lxd(self.path)

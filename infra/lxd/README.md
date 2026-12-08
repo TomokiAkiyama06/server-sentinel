@@ -139,9 +139,9 @@ The re-pass, in this order (each step durable before the next):
    `lxc config device show <vm>`) is saved to
    `devices-<UTC time>-<camN>.json` in the state directory (0600; holds
    serials, keep it out of GitHub);
-2. the time is added to the rate cap's history (`auto.json`);
-3. the latch is written with `reason=in_progress` (a run that dies from here
+2. the latch is written with `reason=in_progress` (a run that dies from here
    on leaves it);
+3. the time is added to the rate cap's history (`auto.json`);
 4. remove: `PUT /1.0/instances/<vm>` without the device, with the ETag of a
    fresh GET and only while the device is still exactly as judged (what
    `lxc config device remove` sends); `usb_repass_auto_removing`;

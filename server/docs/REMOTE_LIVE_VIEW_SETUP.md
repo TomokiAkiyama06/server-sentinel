@@ -711,7 +711,7 @@ re-pass" in `infra/lxd/README.md`. In short:
    vendor/product only or by bus/device number to get it back.
 
 Host-side check (Issue #301 item 1, optional; Owner decision 2026-11-16,
-Issue #405): `infra/lxd/` holds a timer and a read-only root oneshot for the
+Issue #405): `infra/lxd/` holds a timer and a root oneshot (read-only in its default `check` mode) for the
 LXD host that reports a serial-identified camera whose current host node the
 VM's QEMU process no longer holds (`usb_repass_looks_unpassed`, the unit in
 `systemctl --failed`). In its default `check` mode it never removes or adds
