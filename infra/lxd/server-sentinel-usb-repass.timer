@@ -3,7 +3,7 @@
 # PR #399 started runs on the VM start's own USB resets and removed the
 # cameras again (Issue #405, 19:56). Every 5 minutes, the default
 # `camera_offline_notification.after_seconds` of ServerSentinel; the auto
-# mode acts only after two consecutive runs (60 s to 15 min apart) agree.
+# mode acts only after two consecutive runs (60 s to 7.5 min apart, so a skipped run starts the count again) agree.
 [Unit]
 Description=Periodic ServerSentinel host check for USB cameras not passed to the LXD VM
 

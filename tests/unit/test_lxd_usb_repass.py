@@ -749,7 +749,8 @@ class AutoTests(unittest.TestCase):
         (self.state / "auto.json").write_text(json.dumps({"observed": {}, "history": history}))
         _, (code, lines) = self.two_runs()
         self.assertIn("usb_repass_auto_latch reason=rate_cap device=cam1", lines)
-        self.assertEqual([("guest",)], self.lxd.calls)
+        # Latched before the guest exec (PR #442 review).
+        self.assertEqual([], self.lxd.calls)
         self.assertEqual(repass.MAX_PER_DAY, len(self.auto_state()["history"]))
 
     def test_a_clock_stepped_back_counts_against_the_cap(self):
@@ -826,6 +827,47 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn("usb_repass_auto_skipped reason=pending_records", lines)
         self.assertEqual([], self.lxd.calls)
+
+    def test_a_new_qemu_with_the_same_pid_starts_the_count_again(self):
+        # PR #442 review: a quick host reboot can give QEMU the same pid.
+        self.run_once()
+        self.advance()
+        self.host.set_age(3000)
+        code, lines = self.run_once()
+        self.assertIn("usb_repass_auto_waiting device=cam1", lines)
+        self.assertEqual([], self.lxd.calls)
+
+    def test_a_skipped_timer_run_starts_the_count_again(self):
+        # PR #442 review: a run in between that recorded nothing (check mode,
+        # latched, pending records) leaves a gap of two intervals.
+        self.run_once()
+        self.advance(600)
+        code, lines = self.run_once()
+        self.assertIn("usb_repass_auto_waiting device=cam1", lines)
+        self.assertEqual([], self.lxd.calls)
+
+    def test_a_guest_that_enumerates_late_is_still_verified(self):
+        # PR #442 review: the guest checks are spread over the window.
+        original = self.lxd.guest_usb
+        calls = []
+
+        def late(name):
+            calls.append(self.clock[0])
+            found = original(name)
+            if len(calls) < 4:  # the guard's check, then two misses
+                found.discard((VENDOR, PRODUCT, SERIAL_1))
+            return found
+        self.lxd.guest_usb = late
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_repassed device=cam1", lines)
+        gaps = [b - a for a, b in zip(calls[1:], calls[2:])]
+        self.assertTrue(all(gap >= repass.VERIFY_GUEST_GAP_SECONDS for gap in gaps), gaps)
+
+    def test_an_add_refused_before_it_was_sent_latches_with_its_own_reason(self):
+        # PR #442 review: not the QEMU refusal of 2026-11-08.
+        self.lxd.failures["add"] = repass.NotSent("usb_repass_update_precondition_failed")
+        _, (code, lines) = self.two_runs()
+        self.assertEqual("add_not_sent", self.latch()["reason"])
 
     def test_an_unreadable_auto_state_is_kept_and_nothing_is_acted_on(self):
         for content in (b"{not json", b'{"observed": [], "history": []}',
@@ -966,6 +1008,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         output = {"1": "/1.0/instances/vm/logs/exec-output/exec_1.stdout",
                   "2": "/1.0/instances/vm/logs/exec-output/exec_1.stderr"}
         server.logs = {output["1"]: server.guest_output, output["2"]: b""}
+        if not server.exec_output_published:
+            # Still running: named after the operation, not yet in its metadata.
+            uuid = f"00000000-0000-0000-0000-{len(server.operations):012d}"
+            base = f"/1.0/instances/vm/logs/exec-output/exec_{uuid}"
+            server.logs = {f"{base}.stdout": server.guest_output, f"{base}.stderr": b""}
+            self._operation({})
+            return
         self._operation({"return": server.exec_return, "output": output})
 
     def do_DELETE(self):
@@ -999,6 +1048,7 @@ class LxdClientTests(unittest.TestCase):
         self.server.operations = {}
         self.server.operation_status = "Success"
         self.server.wait_errors = 0
+        self.server.exec_output_published = True
         self.server.final_status = None
         self.server.logs = {}
         self.server.guest_output = f"dev\t1d6b\t0003\tx\ndev\t{VENDOR}\t{PRODUCT}\t{SERIAL_1}\nend\n".encode()
@@ -1076,6 +1126,25 @@ class LxdClientTests(unittest.TestCase):
         self.assertEqual(2, len(deletes))
         self.assertEqual({}, self.server.logs)
         self.assertNotIn("usb_repass_guest_output", output.getvalue())
+
+    def test_an_unfinished_exec_deletes_its_output_by_its_operation_id(self):
+        # PR #442 review: LXD 5.21 names the files after the operation and has
+        # not published them in the metadata yet.
+        self.server.operation_status = "Running"
+        self.server.wait_errors = 10 ** 6
+        self.server.exec_output_published = False
+        times = iter(range(0, 10 ** 6, 40))
+        client = repass.Lxd(self.path)
+        client.monotonic = lambda: next(times)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(repass.Failure):
+            client.guest_usb("vm")
+        deletes = [seen[1] for seen in self.server.seen if seen[0] == "DELETE"]
+        uuid = "00000000-0000-0000-0000-000000000000"
+        self.assertEqual([f"/1.0/instances/vm/logs/exec-output/exec_{uuid}.stdout",
+                          f"/1.0/instances/vm/logs/exec-output/exec_{uuid}.stderr"], deletes)
+        self.assertEqual({}, self.server.logs)
+        self.assertNotIn("usb_repass_guest_output_kept", output.getvalue())
 
     def test_device_updates_are_puts_with_the_etag_of_a_fresh_get(self):
         client = repass.Lxd(self.path)
@@ -1218,7 +1287,10 @@ class PackagingTests(unittest.TestCase):
         self.assertNotIn("OnUnitInactiveSec", timer)
         # Two consecutive timer runs (5 minutes apart) fit the window.
         self.assertLess(repass.CONSECUTIVE_MIN_SECONDS, 300 - 30)
-        self.assertGreater(repass.CONSECUTIVE_MAX_SECONDS, 300 + 30 + repass.UNIT_TIMEOUT_SECONDS / 4)
+        self.assertGreater(repass.CONSECUTIVE_MAX_SECONDS, 300 + 30 + repass.CHECK_WORST_SECONDS / 4)
+        # A timer run in between that recorded nothing breaks the count
+        # (PR #442 review): two intervals no longer fit.
+        self.assertLess(repass.CONSECUTIVE_MAX_SECONDS, 2 * 300 - 30)
         # The first timer run comes after the boot grace (Issue #402 (7)).
         self.assertIn("\nOnBootSec=10min\n", timer)
         self.assertLess(repass.BOOT_GRACE_SECONDS, 600)

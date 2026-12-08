@@ -90,7 +90,11 @@ LXD_WAIT_GAP_SECONDS = 5.0
 # these after the first (the timer runs every 5 minutes; a manual rerun right
 # after a run, or a gap with missed runs, starts the count again).
 CONSECUTIVE_MIN_SECONDS = 60.0
-CONSECUTIVE_MAX_SECONDS = 900.0
+# 1.5 timer intervals (the timer runs every 5 min): a timer run in between
+# that did not record a sighting (check mode, latched, pending records, a
+# busy lock, a host reboot) makes the gap too long, so the count starts
+# again (PR #442 review).
+CONSECUTIVE_MAX_SECONDS = 450.0
 # Rate cap (Owner decision 2026-12-07); a re-pass beyond it latches.
 CAMERA_GAP_SECONDS = 3600.0
 DAY_SECONDS = 86400.0
@@ -106,6 +110,9 @@ EXEC_LIMIT_SECONDS = 30
 VERIFY_SECONDS = 60.0
 VERIFY_GAP_SECONDS = 3.0
 VERIFY_GUEST_ATTEMPTS = 5
+# The guest checks are spread over the window (PR #442 review): a guest that
+# enumerates the camera late is still seen.
+VERIFY_GUEST_GAP_SECONDS = 12.0
 # Worst cases, derived. The read-only judgement: the boot wait (its last
 # attempt starts before LXD_WAIT_SECONDS end), the instance and state reads,
 # the settle and the second sample.
@@ -324,10 +331,14 @@ class Lxd:
             # the operation and remove it, or say that it was kept.
             metadata = self.operation_metadata(operation)
             paths = self._output_paths(name, metadata)
-            if paths:
-                self._delete_outputs(paths)
-            else:
-                log("usb_repass_guest_output_unknown")
+            if not paths:
+                # LXD 5.21 opens `exec_<operation id>.stdout/.stderr` when the
+                # exec starts and names them so; deleting them now unlinks the
+                # files even while the exec still writes (PR #442 review).
+                uuid = operation.rsplit("/", 1)[1]
+                base = f"/1.0/instances/{name}/logs/exec-output/exec_{uuid}"
+                paths = {"1": f"{base}.stdout", "2": f"{base}.stderr"}
+            self._delete_outputs(paths)
             raise
         result = metadata.get("metadata")
         if not isinstance(result, dict):
@@ -534,6 +545,15 @@ def process_age(pid, proc=PROC):
         raise Failure("usb_repass_qemu_unreadable") from None
 
 
+def process_start(pid, proc=PROC):
+    """The process's start time in clock ticks since boot (`stat` field 22), or None."""
+    try:
+        with open(os.path.join(proc, str(pid), "stat"), "rb") as handle:
+            return int(handle.read(4096).rsplit(b")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def read_pending(directory):
     """The pending device configurations the old automatic re-pass left, read only.
 
@@ -639,9 +659,12 @@ class AutoState:
                           {"observed": self.observed, "history": self.history})
             self.saved = self.snapshot()
 
-    def consecutive(self, name, pid, node, now):
+    def consecutive(self, name, pid, start, node, now):
+        # The QEMU start time too: after a host reboot a new QEMU may get the
+        # same pid (PR #442 review).
         previous = self.observed.get(name)
-        return (previous is not None and previous["pid"] == pid and previous["node"] == node
+        return (previous is not None and previous["pid"] == pid and start is not None
+                and previous.get("start") == start and previous["node"] == node
                 and CONSECUTIVE_MIN_SECONDS <= now - previous["at"] <= CONSECUTIVE_MAX_SECONDS)
 
     def allowed(self, name, now):
@@ -703,11 +726,14 @@ def verify(lxd, instance, key, pid, sleep, monotonic, sysfs, proc):
     """Whether QEMU holds the camera's one host node and the guest lists the camera."""
     deadline = monotonic() + VERIFY_SECONDS
     guest_checks = 0
+    next_guest = monotonic()
     while True:
         sleep(VERIFY_GAP_SECONDS)
         nodes = host_nodes(sysfs).get(key, [])
-        if len(nodes) == 1 and nodes[0] in usb_fds(pid, proc)[0] and guest_checks < VERIFY_GUEST_ATTEMPTS:
+        if (len(nodes) == 1 and nodes[0] in usb_fds(pid, proc)[0]
+                and guest_checks < VERIFY_GUEST_ATTEMPTS and monotonic() >= next_guest):
             guest_checks += 1
+            next_guest = monotonic() + VERIFY_GUEST_GAP_SECONDS
             try:
                 if key in lxd.guest_usb(instance):
                     return True
@@ -767,6 +793,11 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
     try:
         # The same configuration, every key it had (README "Manual re-pass").
         lxd.put_devices(instance, lambda d: {**d, name: config}, require=lambda d: name not in d)
+    except NotSent as error:
+        # Not QEMU's refusal of 2026-11-08: LXD never got the add. Still not
+        # retried; its own reason tells the Owner (PR #442 review).
+        log(f"{error.args[0]} step=add", name)
+        return fail("add_not_sent")
     except Failure as error:
         # Never retried (Issue #405: QEMU then refuses every add until the VM
         # restarts); the Owner decides.
@@ -796,13 +827,14 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
     moment = now()
     observed = {}
     candidates = []
+    start = process_start(pid, proc)
     for name in names:
         if verdicts[name] != "needs_repass":
             continue
         key = identity(devices[name])
         node = second[key][0]
-        observed[name] = {"pid": pid, "node": node, "at": moment}
-        if not state.consecutive(name, pid, node, moment):
+        observed[name] = {"pid": pid, "start": start, "node": node, "at": moment}
+        if not state.consecutive(name, pid, start, node, moment):
             log("usb_repass_auto_waiting", name)
         elif deleted < 1:
             # The re-enumeration this repairs leaves QEMU on a deleted node.
@@ -813,6 +845,14 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
     state.save()
     if not candidates:
         return set()
+    # Before the guest exec (PR #442 review): a camera beyond the cap latches
+    # without writing the guest's serials anywhere first.
+    for name in candidates:
+        if not state.allowed(name, moment):
+            latch(directory, "rate_cap", name, moment)
+            state.observed = {}
+            state.save()
+            return set()
     try:
         guest = lxd.guest_usb(instance)
     except Failure as error:
@@ -841,11 +881,6 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
     if chosen is None:
         return set()
     key = identity(devices[chosen])
-    if not state.allowed(chosen, moment):
-        latch(directory, "rate_cap", chosen, moment)
-        state.observed = {}
-        state.save()
-        return set()
     del state.observed[chosen]
     state.save()
     if repass(lxd, instance, chosen, devices[chosen], key, pid, state, directory, sleep, now,
