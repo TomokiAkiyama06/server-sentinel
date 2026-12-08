@@ -370,7 +370,8 @@ class Lxd:
         for path in paths.values():
             try:
                 status, _, _ = self.request("DELETE", path)
-                kept = status != 200
+                # 404: never written (the exec did not start) or already gone.
+                kept = status not in (200, 404)
             except Failure:
                 kept = True
             if kept:
@@ -780,6 +781,10 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
     except NotSent as error:
         log(f"{error.args[0]} step=remove", name)
         log("usb_repass_auto_skipped reason=remove_not_sent", name)
+        # Nothing changed: not a re-pass for the rate cap (PR #442 review).
+        if state.history and state.history[-1] == [name, moment]:
+            state.history.pop()
+            state.save()
         try:
             os.unlink(os.path.join(directory, LATCH))
             _fsync_dir(directory)
@@ -845,14 +850,6 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
     state.save()
     if not candidates:
         return set()
-    # Before the guest exec (PR #442 review): a camera beyond the cap latches
-    # without writing the guest's serials anywhere first.
-    for name in candidates:
-        if not state.allowed(name, moment):
-            latch(directory, "rate_cap", name, moment)
-            state.observed = {}
-            state.save()
-            return set()
     try:
         guest = lxd.guest_usb(instance)
     except Failure as error:
@@ -860,6 +857,14 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
         for name in candidates:
             log("usb_repass_auto_skipped reason=guest_unreadable", name)
         return set()
+    # The guest's listing must be comparable with the host's (PR #442
+    # review): every camera the host sees passed must be in it with the same
+    # vendor, product and serial, or a camera missing from it proves nothing.
+    for name in names:
+        if verdicts[name] == "held" and identity(devices[name]) not in guest:
+            for candidate in candidates:
+                log("usb_repass_auto_skipped reason=guest_inconsistent", candidate)
+            return set()
     # A camera-specific rejection moves on to the next candidate (PR #442
     # review), so one camera the guard keeps refusing cannot starve another;
     # still at most one re-pass per run.
@@ -881,6 +886,14 @@ def auto_step(lxd, instance, names, devices, verdicts, second, pid, deleted, sta
     if chosen is None:
         return set()
     key = identity(devices[chosen])
+    # Only for the camera every other guard let through (PR #442 review): a
+    # capped camera the guest still lists, or that the host no longer
+    # agrees on, does not stop the auto mode.
+    if not state.allowed(chosen, moment):
+        latch(directory, "rate_cap", chosen, moment)
+        state.observed = {}
+        state.save()
+        return set()
     del state.observed[chosen]
     state.save()
     if repass(lxd, instance, chosen, devices[chosen], key, pid, state, directory, sleep, now,

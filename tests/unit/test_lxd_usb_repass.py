@@ -622,7 +622,7 @@ class AutoTests(unittest.TestCase):
 
     def test_a_guest_that_has_the_camera_or_cannot_answer_stops_everything(self):
         # Issue #405: the host-side signal reported healthy cameras.
-        self.lxd.guest = {ROOT_HUB, (VENDOR, PRODUCT, SERIAL_1)}
+        self.lxd.guest = {ROOT_HUB, (VENDOR, PRODUCT, SERIAL_1), (VENDOR, PRODUCT, SERIAL_2)}
         _, (code, lines) = self.two_runs()
         self.assertEqual(1, code)
         self.assertIn("usb_repass_auto_skipped reason=guest_has_camera device=cam1", lines)
@@ -709,7 +709,7 @@ class AutoTests(unittest.TestCase):
                              repass.VERIFY_SECONDS + repass.VERIFY_GAP_SECONDS)
         # QEMU holds it but the guest does not list it.
         self.setUp()
-        self.lxd.guest = {ROOT_HUB}
+        self.lxd.guest = {ROOT_HUB, (VENDOR, PRODUCT, SERIAL_2)}
         _, (code, lines) = self.two_runs()
         self.assertIn("usb_repass_auto_latch reason=verify_failed device=cam1", lines)
         self.assertEqual(1 + repass.VERIFY_GUEST_ATTEMPTS,
@@ -749,8 +749,8 @@ class AutoTests(unittest.TestCase):
         (self.state / "auto.json").write_text(json.dumps({"observed": {}, "history": history}))
         _, (code, lines) = self.two_runs()
         self.assertIn("usb_repass_auto_latch reason=rate_cap device=cam1", lines)
-        # Latched before the guest exec (PR #442 review).
-        self.assertEqual([], self.lxd.calls)
+        # Only for the camera every other guard let through (PR #442 review).
+        self.assertEqual([("guest",)], self.lxd.calls)
         self.assertEqual(repass.MAX_PER_DAY, len(self.auto_state()["history"]))
 
     def test_a_clock_stepped_back_counts_against_the_cap(self):
@@ -868,6 +868,31 @@ class AutoTests(unittest.TestCase):
         self.lxd.failures["add"] = repass.NotSent("usb_repass_update_precondition_failed")
         _, (code, lines) = self.two_runs()
         self.assertEqual("add_not_sent", self.latch()["reason"])
+
+    def test_a_guest_listing_that_misses_a_held_camera_proves_nothing(self):
+        # PR #442 review: the guest must list the camera the host sees passed
+        # (cam2) with the same values, or a missing cam1 proves nothing.
+        self.lxd.guest = {ROOT_HUB, (VENDOR, PRODUCT, "OTHER-ENCODING")}
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_auto_skipped reason=guest_inconsistent device=cam1", lines)
+        self.assertEqual([], self.writes())
+
+    def test_a_capped_camera_the_guest_still_lists_does_not_latch(self):
+        # PR #442 review: the cap applies only to the camera every other guard
+        # let through.
+        moment = self.wall[0] + repass.CONSECUTIVE_MIN_SECONDS
+        (self.state / "auto.json").write_text(json.dumps({"observed": {}, "history": [["cam1", moment - 600]]}))
+        self.lxd.guest = {ROOT_HUB, (VENDOR, PRODUCT, SERIAL_1), (VENDOR, PRODUCT, SERIAL_2)}
+        _, (code, lines) = self.two_runs()
+        self.assertIn("usb_repass_auto_skipped reason=guest_has_camera device=cam1", lines)
+        self.assertIsNone(self.latch())
+
+    def test_a_remove_that_was_not_sent_does_not_count_against_the_cap(self):
+        # PR #442 review: LXD changed nothing.
+        self.lxd.failures["remove"] = repass.NotSent("usb_repass_update_precondition_failed")
+        self.two_runs()
+        self.assertEqual([], self.auto_state()["history"])
+        self.assertIsNone(self.latch())
 
     def test_an_unreadable_auto_state_is_kept_and_nothing_is_acted_on(self):
         for content in (b"{not json", b'{"observed": [], "history": []}',
@@ -1012,7 +1037,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             # Still running: named after the operation, not yet in its metadata.
             uuid = f"00000000-0000-0000-0000-{len(server.operations):012d}"
             base = f"/1.0/instances/vm/logs/exec-output/exec_{uuid}"
-            server.logs = {f"{base}.stdout": server.guest_output, f"{base}.stderr": b""}
+            server.logs = ({f"{base}.stdout": server.guest_output, f"{base}.stderr": b""}
+                           if server.logs_written else {})
             self._operation({})
             return
         self._operation({"return": server.exec_return, "output": output})
@@ -1049,6 +1075,7 @@ class LxdClientTests(unittest.TestCase):
         self.server.operation_status = "Success"
         self.server.wait_errors = 0
         self.server.exec_output_published = True
+        self.server.logs_written = True
         self.server.final_status = None
         self.server.logs = {}
         self.server.guest_output = f"dev\t1d6b\t0003\tx\ndev\t{VENDOR}\t{PRODUCT}\t{SERIAL_1}\nend\n".encode()
@@ -1144,6 +1171,19 @@ class LxdClientTests(unittest.TestCase):
         self.assertEqual([f"/1.0/instances/vm/logs/exec-output/exec_{uuid}.stdout",
                           f"/1.0/instances/vm/logs/exec-output/exec_{uuid}.stderr"], deletes)
         self.assertEqual({}, self.server.logs)
+        self.assertNotIn("usb_repass_guest_output_kept", output.getvalue())
+
+    def test_an_output_that_was_never_written_is_not_reported_as_kept(self):
+        # PR #442 review: 404 on the delete means nothing is left behind.
+        self.server.operation_status = "Failure"
+        self.server.wait_errors = 1
+        self.server.exec_output_published = False
+        self.server.logs_written = False
+        client = repass.Lxd(self.path)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(repass.Failure):
+            client.guest_usb("vm")
+        self.assertEqual(2, len([seen for seen in self.server.seen if seen[0] == "DELETE"]))
         self.assertNotIn("usb_repass_guest_output_kept", output.getvalue())
 
     def test_device_updates_are_puts_with_the_etag_of_a_fresh_get(self):

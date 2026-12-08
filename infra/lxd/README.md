@@ -112,20 +112,24 @@ changed and the run says why (`usb_repass_auto_waiting` or
 | QEMU holds at least one fd on a **deleted** `/dev/bus/usb` node (the signature of the re-enumeration this repairs). This counts the whole QEMU process, not this camera: a deleted node cannot be mapped back to a camera, so another camera's leftover fd also satisfies it, and the guest check is what decides | `reason=no_deleted_fd` |
 | **guest check** (independent of the host signal): LXD exec runs a fixed shell script in the guest that lists the guest's USB sysfs; it must succeed, end with its end marker, list at least one device, and list **no** device with the camera's vendor, product and serial | `reason=guest_unreadable` / `reason=guest_has_camera` |
 | right after the guest check, the host node and QEMU's fds are unchanged | `reason=host_changed` |
-| rate cap, checked for every candidate **before** the guest check (so a capped run writes no guest output): no re-pass of this camera in the last hour, fewer than 6 re-passes (all cameras) in the last 24 h | **latch** `reason=rate_cap` |
+| the guest's listing is comparable: every camera the host judges `held` is in it with the same vendor, product and serial (otherwise a camera missing from it proves nothing) | `reason=guest_inconsistent`: nothing acted on |
+| rate cap, only for the one camera every guard above let through (a capped camera the guest still lists does not latch): no re-pass of this camera in the last hour, fewer than 6 re-passes (all cameras) in the last 24 h; a remove LXD refused before changing anything is not counted | **latch** `reason=rate_cap` |
 
 The guest check is the protection against the 2026-11-08 incident: there the
 host signal was wrong while the guest had both cameras, so the guest guard
 would have stopped it. A guest that still lists a camera that delivers
 nothing (seen once, 2026-10-19) is therefore also left to the manual
-procedure; on 2026-12-07 and 2026-12-08 the guest had lost the camera on
+procedure. The guest output is parsed strictly on purpose: a line that
+cannot be read could be the camera itself, so skipping it would let the
+guard pass; any such line makes the check `guest_unreadable`. On 2026-12-07 and 2026-12-08 the guest had lost the camera on
 every drop, so the guard let the re-pass through. The guest check needs the LXD agent in the VM (as `lxc exec`
 does) and nothing in the guest besides `/bin/sh`; LXD writes the script's
 output (the guest's USB serials) to its log directory on the host, and the
 run deletes it after reading, also when the exec failed (found from the
 operation; when the exec has not finished, by the names LXD 5.21 gives them,
 `exec_<operation id>.stdout/.stderr`, which unlinks them even while the exec
-still writes; `usb_repass_guest_output_kept` if a delete fails; it is root-only under `/var/snap/lxd/common/lxd/logs/<vm>/`).
+still writes; `usb_repass_guest_output_kept` if a delete fails (a `404`, a
+file never written, is not); it is root-only under `/var/snap/lxd/common/lxd/logs/<vm>/`).
 
 The re-pass, in this order (each step durable before the next):
 
