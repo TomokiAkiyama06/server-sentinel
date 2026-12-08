@@ -25,7 +25,7 @@ every add (`/dev/fdset`) until the VM was stopped; a udev rule started it
 again on the VM start's own USB resets, so the cameras were out of the VM
 twice. The auto mode keeps the lessons: a guest-side guard independent of
 the host signal, two consecutive sightings, one camera per run, no retry of
-a failed add, a latch, a rate cap, and the timer as the only trigger (no
+an add that reached QEMU, a latch, a rate cap, and the timer as the only trigger (no
 udev rule).
 
 ## What it checks
@@ -110,7 +110,7 @@ changed and the run says why (`usb_repass_auto_waiting` or
 | it was `looks_unpassed` in the **previous run too**, 60 s to 7.5 min earlier on the monotonic clock (1.5 timer intervals; a stepped wall clock does not count), with the same QEMU process (pid **and** start time, so a new QEMU after a host reboot never counts) and the same host node (remembered in `auto.json`); a timer run in between that recorded no sighting (check mode, a latched run, a run blocked by pending records or a busy lock, a host reboot) leaves a gap too long to count, and a run that judged differently replaces the sighting, so the count starts again. A manual `--check` run records nothing and does not break the count | `usb_repass_auto_waiting` |
 | no leftover pending record of the 2026-11-08 version, and its `state.json` readable ("Leftover pending records" below) | `reason=pending_records`: nothing acted on |
 | QEMU holds at least one fd on a **deleted** `/dev/bus/usb` node (the signature of the re-enumeration this repairs). This counts the whole QEMU process, not this camera: a deleted node cannot be mapped back to a camera, so another camera's leftover fd also satisfies it, and the guest check is what decides | `reason=no_deleted_fd` |
-| **guest check** (independent of the host signal): the guest's USB sysfs (`/sys/bus/usb/devices`) is read through LXD's file API (GET requests only, answered by the LXD agent in the VM; nothing runs in the guest for it and nothing is written on the host); every read must succeed within 30 s, the listing must hold at least one device, no device (an interface such as `1-1:1.0` is not one) may have an unreadable vendor or product (for example while the guest re-enumerates it), and **no** device may have the camera's vendor, product and serial | `reason=guest_unreadable` / `reason=guest_has_camera` |
+| **guest check** (independent of the host signal): the guest's USB sysfs (`/sys/bus/usb/devices`) is read through LXD's file API (GET requests only, answered by the LXD agent in the VM; nothing runs in the guest for it and nothing is written on the host); every read must succeed within 30 s, the listing fit in 64 KiB and each attribute in 256 bytes (as the host reads them; the answers are held in memory under the unit's `MemoryMax`), the listing must hold at least one device, no device (an interface such as `1-1:1.0` is not one) may have an unreadable vendor or product (for example while the guest re-enumerates it), and **no** device may have the camera's vendor, product and serial | `reason=guest_unreadable` / `reason=guest_has_camera` |
 | right after the guest check, the host node and QEMU's fds are unchanged | `reason=host_changed` |
 | the guest's listing is comparable: every camera the host judges `held` is in it with the same vendor, product and serial, and no guest device of a candidate's vendor and product has a serial that matches no configured camera (an empty or unreadable serial; this also covers the case with no camera held, as on 2026-11-08). Otherwise a camera missing from it proves nothing | `reason=guest_inconsistent`: nothing acted on |
 | rate cap, only for the one camera every guard above let through (a capped camera the guest still lists does not latch): no re-pass of this camera in the last hour, fewer than 6 re-passes (all cameras) in the last 24 h; a remove refused before anything was sent (a `412`) does not count; one that repeats costs a GET and a refused PUT per attempt and writes no new backup (an identical backup is not written again) | **latch** `reason=rate_cap` |
@@ -146,7 +146,9 @@ The re-pass, in this order (each step durable before the next):
    fresh GET and only while the device is still exactly as judged (what
    `lxc config device remove` sends); `usb_repass_auto_removing`;
 5. add: the same with the device added back with **every key it had**
-   (e.g. `required=false` too); `usb_repass_auto_adding`. **Never retried**;
+   (e.g. `required=false` too); `usb_repass_auto_adding`. An add that
+   reached LXD and failed is **never retried**; only an add LXD never got (a
+   `412`, or its fresh GET failed) is sent once more with a fresh GET;
 6. verify within 60 s: exactly one host node, QEMU holds it live, and the
    guest check lists the camera (at most 5 guest checks, at least 12 s
    apart, so a guest that enumerates the camera late is still seen); then the latch is removed and
@@ -165,8 +167,11 @@ limit; a failed read during the verification counts as `verify_failed`.
 Every latch also forgets the previous sightings, so after the Owner clears it
 two new consecutive sightings are needed. Any other failure from step 4 on leaves the
 latch with a reason: `remove_failed` (the remove's outcome is not known),
-`add_not_sent` (LXD refused the add before it reached QEMU, for example a
-`412` or another `4xx`; the device is **missing** from the instance; not retried either),
+`add_not_sent` (LXD refused the add before it reached QEMU: a `4xx`, or a
+`412` / failed GET twice; the device is **missing** from the instance),
+`add_present` (the device was back in the instance before the add, someone
+added it in between; it is **not** missing: verify it as in "Manual
+re-pass" step 3),
 `add_failed` (as on 2026-11-08: the device is very likely **missing** from
 the instance), `verify_failed`, or `in_progress` (the run died or timed
 out). A latched run prints `usb_repass_auto_latch reason=<word>` once, then

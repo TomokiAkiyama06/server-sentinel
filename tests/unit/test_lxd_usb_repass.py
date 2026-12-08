@@ -977,6 +977,20 @@ class AutoTests(unittest.TestCase):
         self.assertIsNone(repass.newest_backup(str(self.state), "cam1"))
         self.assertIsNotNone(repass.newest_backup(str(self.state), "x-cam1"))
 
+    def test_a_device_put_back_before_the_add_latches_as_present(self):
+        # PR #442 review: not "missing".
+        self.lxd.failures["add"] = repass.NotSent("usb_repass_changed")
+        self.two_runs()
+        self.assertEqual("add_present", self.latch()["reason"])
+        self.assertEqual([("remove", "cam1"), ("add", "cam1")], self.writes())
+
+    def test_an_add_refused_outright_is_not_retried(self):
+        # PR #442 review: LXD would refuse the same body again.
+        self.lxd.failures["add"] = repass.NotSent("usb_repass_update_refused")
+        self.two_runs()
+        self.assertEqual("add_not_sent", self.latch()["reason"])
+        self.assertEqual([("remove", "cam1"), ("add", "cam1")], self.writes())
+
     def test_an_unreadable_auto_state_is_kept_and_nothing_is_acted_on(self):
         for content in (b"{not json", b'{"observed": [], "history": []}',
                         b'{"observed": {}, "history": [["cam1"]]}'):
@@ -1306,6 +1320,13 @@ class LxdClientTests(unittest.TestCase):
             repass.Lxd(self.path).request("GET", "/1.0/instances/vm")
         self.assertEqual("usb_repass_lxd_unreachable", raised.exception.args[0])
         self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_an_oversized_guest_answer_fails_the_check_without_holding_it(self):
+        # PR #442 review: the answers are held in memory under MemoryMax.
+        (self.guest.sysfs / "1-15" / "serial").write_bytes(b"x" * (repass.GUEST_ATTRIBUTE_LIMIT + 1))
+        with self.assertRaises(repass.Failure) as raised:
+            repass.Lxd(self.path).guest_usb("vm")
+        self.assertEqual("usb_repass_guest_unreadable", raised.exception.args[0])
 
     def test_device_updates_are_puts_with_the_etag_of_a_fresh_get(self):
         client = repass.Lxd(self.path)

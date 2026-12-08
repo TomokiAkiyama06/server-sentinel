@@ -109,6 +109,11 @@ OPERATION_LIMIT_SECONDS = 60
 GUEST_LIMIT_SECONDS = 30
 GUEST_SYSFS = "/sys/bus/usb/devices"
 MAX_GUEST_ENTRIES = 256
+# The guest's answers are held in memory (the unit's MemoryMax=128M): the
+# listing up to 64 KiB, each attribute up to 256 bytes as the host reads
+# them (PR #442 review); a longer answer makes the check fail closed.
+GUEST_LISTING_LIMIT = 1 << 16
+GUEST_ATTRIBUTE_LIMIT = 256
 GUEST_ENTRY = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,31}\Z")
 # After the add: QEMU must hold the new node and the guest list the camera
 # within VERIFY_SECONDS, sampled every VERIFY_GAP_SECONDS, with at most
@@ -188,7 +193,7 @@ class Lxd:
         self.monotonic = monotonic
         self.sleep = sleep
 
-    def request(self, method, url, body=None, etag=None, raw=False):
+    def request(self, method, url, body=None, etag=None, raw=False, limit=1 << 20):
         """`(status, etag, data)`: data is the JSON object, or the bytes when `raw`.
 
         One total bound of REQUEST_TIMEOUT_SECONDS for the connect, the
@@ -224,9 +229,9 @@ class Lxd:
             response = connection.getresponse()
             content = b""
             # `isclosed`: the whole body was read (the socket may be closed).
-            while len(content) < (1 << 20) and not response.isclosed():
+            while len(content) < limit and not response.isclosed():
                 sock.settimeout(left())
-                chunk = response.read1(min(1 << 16, (1 << 20) - len(content)))
+                chunk = response.read1(min(1 << 16, limit - len(content)))
                 if not chunk:
                     break
                 content += chunk
@@ -354,14 +359,18 @@ class Lxd:
         """
         deadline = self.monotonic() + GUEST_LIMIT_SECONDS
 
-        def read(path):
+        def read(path, limit):
             if self.monotonic() >= deadline:
                 raise Failure("usb_repass_guest_timeout")
             query = urllib.parse.quote(path, safe="/")
-            status, _, content = self.request("GET", f"/1.0/instances/{name}/files?path={query}", raw=True)
+            # One byte over the limit tells a longer answer from one that fits.
+            status, _, content = self.request("GET", f"/1.0/instances/{name}/files?path={query}",
+                                              raw=True, limit=limit + 1)
+            if len(content) > limit:
+                raise Failure("usb_repass_guest_unreadable")
             return status, content
 
-        status, content = read(GUEST_SYSFS)
+        status, content = read(GUEST_SYSFS, GUEST_LISTING_LIMIT)
         try:
             listing = json.loads(content).get("metadata") if status == 200 else None
         except (ValueError, AttributeError):
@@ -377,7 +386,7 @@ class Lxd:
                 raise Failure("usb_repass_guest_unreadable")
             values = []
             for attribute in ("idVendor", "idProduct", "serial"):
-                status, content = read(f"{GUEST_SYSFS}/{entry}/{attribute}")
+                status, content = read(f"{GUEST_SYSFS}/{entry}/{attribute}", GUEST_ATTRIBUTE_LIMIT)
                 if status == 404:
                     content = b""
                 elif status != 200 or not isinstance(content, bytes):
@@ -792,8 +801,10 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
 
     The order makes every interruption safe: the backup is written first,
     then the latch (`in_progress`), then the rate-cap stamp, and only then is
-    the remove sent. Only a verified add removes the latch again; a refusal
-    before anything was sent removes it too (nothing changed).
+    the remove sent. Only a verified add removes the latch again. A remove
+    that LXD never applied (a `412`, a changed device, a missing ETag, a
+    failed fresh GET) removes it too (nothing changed); a `4xx` refusal of
+    the remove latches `remove_refused`.
     """
     moment = now()
 
@@ -857,14 +868,20 @@ def repass(lxd, instance, name, config, key, pid, state, directory, sleep, now, 
         try:
             lxd.put_devices(instance, lambda d: {**d, name: config}, require=lambda d: name not in d)
         except NotSent as error:
+            if error.args[0] in ("usb_repass_update_refused", "usb_repass_changed"):
+                raise
             # LXD never got the add (a `412`, or the fresh GET failed), so
             # QEMU's refusal of 2026-11-08 cannot be behind it: one more try
-            # with a fresh GET (PR #442 review). A plain Failure is never
-            # retried.
+            # with a fresh GET (PR #442 review). A plain Failure and an
+            # outright refusal (LXD would refuse it again) are not retried.
             log(f"{error.args[0]} step=add", name)
             lxd.put_devices(instance, lambda d: {**d, name: config}, require=lambda d: name not in d)
     except NotSent as error:
         log(f"{error.args[0]} step=add", name)
+        if error.args[0] == "usb_repass_changed":
+            # The device is back in the instance (someone added it in
+            # between): not missing (PR #442 review).
+            return fail("add_present")
         return fail("add_not_sent")
     except Failure as error:
         # Never retried (Issue #405: QEMU then refuses every add until the VM
